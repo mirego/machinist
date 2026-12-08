@@ -1,0 +1,66 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: workload
+displayName: Machinist Runner (Node + Python + Pi)
+description: >-
+  Ephemeral Docker Sandbox workload for Machinist with Bash, Python 3,
+  Node.js, Git, GitHub CLI, and Pi configured with Forra and Gilfoyle providers.
+version: "0.1.0"
+
+provides: ["machinist-runner"]
+
+capabilities:
+  - type: com.docker.sandbox/sbx@1
+
+  - type: com.docker.sandbox/resources@1
+    config:
+      cpu: 2
+      memory: 4g
+
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          # Forra (Mirego LLM gateway) and Gilfoyle (shared Sparks).
+          - interne.scout.mirego.com
+          - "10.4.0.15"
+          # GitHub and npm.
+          - github.com
+          - api.github.com
+          - codeload.github.com
+          - "**.githubusercontent.com"
+          - registry.npmjs.org
+
+  - type: com.docker.sandbox/credential@1
+    description: Forra LLM gateway API key
+    config:
+      service: forra
+      phase: runtime
+      apiKey:
+        name: FORRA_API_KEY
+        proxyManaged: true
+        inject:
+          - {domain: interne.scout.mirego.com, header: Authorization, format: "Bearer %s"}
+
+  - type: com.docker.sandbox/credential@1
+    description: Gilfoyle shared model gateway API key
+    config:
+      service: gilfoyle
+      phase: runtime
+      apiKey:
+        name: GILFOYLE_API_KEY
+        proxyManaged: true
+        inject:
+          - {domain: "10.4.0.15", header: Authorization, format: "Bearer %s"}
+
+  - type: com.docker.sandbox/credential@1
+    description: GitHub token for git and gh
+    config:
+      service: github
+      phase: runtime
+      apiKey:
+        name: GH_TOKEN
+        proxyManaged: true
+        inject:
+          - {domain: api.github.com, header: Authorization, format: "Bearer %s"}
+          - {domain: github.com, header: Authorization, username: x-access-token, format: "%s"}

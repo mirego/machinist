@@ -274,12 +274,59 @@ export function quickCounts(tickets = [], source = "", running = new Set()) {
   return counts;
 }
 
+// ticketPRs returns the normalized list of pull requests on a ticket, falling
+// back to the legacy single pr_number field when prs is absent.
+export function ticketPRs(ticket) {
+  if (Array.isArray(ticket?.prs) && ticket.prs.length > 0) {
+    return ticket.prs
+      .filter(pr => pr && pr.repo && pr.number > 0)
+      .map(pr => {
+        const state = prStateLabels[pr.state] ? pr.state : "";
+        return {
+          repo: pr.repo,
+          number: pr.number,
+          state,
+          label: state ? prStateLabels[state] : "",
+          state_at: pr.state_at || "",
+          href: `https://github.com/${pr.repo}/pull/${pr.number}`,
+          merge_gate_risk: pr.merge_gate_risk || "",
+        };
+      });
+  }
+  if (ticket?.pr_number && ticket?.repo) {
+    const state = prStateLabels[ticket.pr_state] ? ticket.pr_state : "";
+    return [{
+      repo: ticket.repo,
+      number: ticket.pr_number,
+      state,
+      label: prState(ticket),
+      state_at: ticket.pr_state_at || "",
+      href: prLink(ticket),
+      merge_gate_risk: ticket.merge_gate_risk || "",
+    }];
+  }
+  return [];
+}
+
 // prChip is what a job's pull request chip shows: its number, its state on
-// GitHub, and where it links. A job without a pull request has none.
+// GitHub, and where it links (or a summary chip when a job opened multiple PRs).
 export function prChip(ticket) {
-  if (!ticket?.pr_number) return null;
-  const state = prStateLabels[ticket.pr_state] ? ticket.pr_state : "";
-  return { number: ticket.pr_number, state, label: prState(ticket), href: prLink(ticket) };
+  const prs = ticketPRs(ticket);
+  if (prs.length === 0) return null;
+  if (prs.length === 1) {
+    const only = prs[0];
+    return { number: only.number, state: only.state, label: only.label, href: only.href };
+  }
+  const merged = prs.filter(pr => pr.state === "merged").length;
+  const open = prs.filter(pr => pr.state === "open" || !pr.state).length;
+  const state = open > 0 ? "open" : merged > 0 ? "merged" : "closed";
+  const label = merged > 0 ? `${merged}/${prs.length} merged` : (open > 0 ? `${open} open` : "Closed");
+  return {
+    count: prs.length,
+    state,
+    label,
+    title: prs.map(pr => `${pr.repo}#${pr.number}${pr.label ? ` (${pr.label})` : ""}`).join("\n"),
+  };
 }
 
 const mergeGateRiskLabels = {

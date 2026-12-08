@@ -45,8 +45,9 @@ func NormalizeLabels(labels []string) ([]string, error) {
 
 // Runner is the configuration of one machine or cluster that runs steps.
 type Runner struct {
-	Kubernetes *Kubernetes `yaml:"kubernetes"`
-	Docker     *Docker     `yaml:"docker"`
+	Kubernetes    *Kubernetes    `yaml:"kubernetes"`
+	Docker        *Docker        `yaml:"docker"`
+	DockerSandbox *DockerSandbox `yaml:"docker_sandbox"`
 	// Env names the variables passed from the runner's own environment to
 	// every step, such as ANTHROPIC_API_KEY or LINEAR_API_KEY.
 	Env []string `yaml:"env"`
@@ -90,6 +91,9 @@ func (r Runner) Kind() string {
 	if r.Kubernetes != nil {
 		return "kubernetes"
 	}
+	if r.DockerSandbox != nil {
+		return "docker-sandbox"
+	}
 	if r.Docker != nil {
 		if r.Docker.Runtime != "" {
 			return fmt.Sprintf("docker (%s)", r.Docker.Runtime)
@@ -104,14 +108,20 @@ func (r Runner) Harnesses() []string { return []string{"steps"} }
 
 // EffectiveEnv returns the deduplicated list of environment variable names
 // forwarded from the runner host to steps, combining top-level env and
-// docker.env when configured.
+// backend-specific env when configured.
 func (r Runner) EffectiveEnv() []string {
-	if r.Docker == nil || len(r.Docker.Env) == 0 {
+	var extra []string
+	if r.Docker != nil {
+		extra = r.Docker.Env
+	} else if r.DockerSandbox != nil {
+		extra = r.DockerSandbox.Env
+	}
+	if len(extra) == 0 {
 		return append([]string(nil), r.Env...)
 	}
-	seen := make(map[string]struct{}, len(r.Env)+len(r.Docker.Env))
-	merged := make([]string, 0, len(r.Env)+len(r.Docker.Env))
-	for _, list := range [][]string{r.Env, r.Docker.Env} {
+	seen := make(map[string]struct{}, len(r.Env)+len(extra))
+	merged := make([]string, 0, len(r.Env)+len(extra))
+	for _, list := range [][]string{r.Env, extra} {
 		for _, name := range list {
 			if _, ok := seen[name]; ok {
 				continue
@@ -160,15 +170,33 @@ func applyRunnerDefaults(runner Runner) (Runner, error) {
 	if runner.Kubernetes != nil && runner.Docker != nil {
 		return Runner{}, errors.New("cannot configure both docker and kubernetes")
 	}
+	if runner.DockerSandbox != nil && (runner.Docker != nil || runner.Kubernetes != nil) {
+		return Runner{}, errors.New("cannot configure docker_sandbox with docker or kubernetes")
+	}
 	if runner.Login && runner.Kubernetes != nil {
 		return Runner{}, errors.New("login: Kubernetes runners do not support login")
 	}
 	if runner.Login && runner.Docker != nil {
 		return Runner{}, errors.New("login: Docker runners do not support login")
 	}
+	if runner.Login && runner.DockerSandbox != nil {
+		return Runner{}, errors.New("login: Docker Sandbox runners do not support login")
+	}
 	if runner.Docker != nil {
 		runner.Docker.applyDefaults()
 		if err := runner.Docker.Validate(); err != nil {
+			return Runner{}, err
+		}
+	}
+	if runner.DockerSandbox != nil {
+		runner.DockerSandbox.applyDefaults()
+		if runner.DockerSandbox.MachinistBinary != "" {
+			runner.DockerSandbox.MachinistBinary, err = resolveConfigPath(runner.DockerSandbox.MachinistBinary, runner.configDir)
+			if err != nil {
+				return Runner{}, fmt.Errorf("resolve docker_sandbox.machinist_binary: %w", err)
+			}
+		}
+		if err := runner.DockerSandbox.Validate(); err != nil {
 			return Runner{}, err
 		}
 	}

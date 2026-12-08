@@ -393,8 +393,35 @@ func RunSteps(ctx context.Context, request RunRequest, workspace Workspace, data
 	output.Patch = savedPatch(workspace.Control)
 	if output.State == StateSucceeded {
 		output.Ship = handedOver(workspace.Control)
+		output.PRs = reportedPRs(workspace.Control)
 	}
 	return output
+}
+
+// reportedPRs reads pull requests recorded in protocol.PRsFile, if any.
+func reportedPRs(control string) []protocol.ReportedPR {
+	body, err := readControlFile(control, protocol.PRsFile)
+	if err != nil || body == "" {
+		return nil
+	}
+	var prs []protocol.ReportedPR
+	if json.Unmarshal([]byte(body), &prs) != nil {
+		return nil
+	}
+	valid := make([]protocol.ReportedPR, 0, len(prs))
+	for _, pr := range prs {
+		pr.Repo = strings.TrimSpace(pr.Repo)
+		pr.BaseBranch = strings.TrimSpace(pr.BaseBranch)
+		pr.State = strings.ToLower(strings.TrimSpace(pr.State))
+		pr.URL = strings.TrimSpace(pr.URL)
+		if pr.Repo != "" && pr.Number > 0 {
+			valid = append(valid, pr)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	return valid
 }
 
 // handedOver is the pull request a step handed to the control plane in

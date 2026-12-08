@@ -89,7 +89,8 @@ function JobCard({ ticket, state, showState, progress, now }) {
   const isGate = state === "waiting";
   const pipelineName = ticket.pipeline || ticket.preset || ticket.agent;
   const hasPipeline = Boolean(pipelineName);
-  const hasFooter = showState || isGate || hasPipeline || Boolean(ticket.pr_number) || Boolean(mergeGateRisk(ticket));
+  const hasPRs = Boolean(ticket.pr_number) || (Array.isArray(ticket.prs) && ticket.prs.length > 0);
+  const hasFooter = showState || isGate || hasPipeline || hasPRs || Boolean(mergeGateRisk(ticket));
   return <li className="board-card" data-state={state}>
     <div className="board-card-top">
       <span className="board-card-repo"><Source source={ticket.source} compact /><span>{ticket.repo}</span></span>

@@ -59,6 +59,22 @@ type Completion struct {
 	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
 	// Triggers lists downstream presets recorded by trigger steps during the run.
 	Triggers []TriggerRequest `json:"triggers,omitempty"`
+	// PRs lists pull requests opened or updated across one or more repositories
+	// during the run (recorded in $MACHINIST_DIR/prs.json).
+	PRs []ReportedPR `json:"prs,omitempty"`
+}
+
+// PRsFile is where a multi-repo publish or merge step writes the pull requests
+// it opened or updated, as a JSON array of ReportedPR, in the control directory.
+const PRsFile = "prs.json"
+
+// ReportedPR identifies one pull request opened or updated during a run.
+type ReportedPR struct {
+	Repo       string `json:"repo"`
+	Number     int    `json:"number"`
+	BaseBranch string `json:"base_branch,omitempty"`
+	State      string `json:"state,omitempty"`
+	URL        string `json:"url,omitempty"`
 }
 
 // TriggerRequest records a downstream preset triggered by a trigger step during

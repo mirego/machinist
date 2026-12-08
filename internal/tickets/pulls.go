@@ -104,6 +104,20 @@ func (s *Store) SetPRState(ctx context.Context, listed Ticket, update PRUpdate) 
 			if update.State == PRMerged {
 				merged = stamp(update.At)
 			}
+			if _, err = tx.ExecContext(ctx, `UPDATE ticket_prs SET pr_state=?, pr_state_at=?, merged_at=COALESCE(?, merged_at), shipping=NULL WHERE ticket_id=? AND repo=? AND pr_number=?`,
+				update.State, stamp(update.At), merged, ticketID, ticket.Repo, update.Number); err != nil {
+				return err
+			}
+			// Keep ticket in pr_ready if other child repo PRs are still open.
+			if nextState == StateDone {
+				var remainingOpen int
+				if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM ticket_prs WHERE ticket_id=? AND COALESCE(pr_state,'') IN ('',?)`, ticketID, PROpen).Scan(&remainingOpen); err != nil {
+					return err
+				}
+				if remainingOpen > 0 {
+					nextState = StatePRReady
+				}
+			}
 			if _, err = tx.ExecContext(ctx, `UPDATE tickets SET state=?,pr_number=?,pr_state=?,pr_state_at=?,merged_at=COALESCE(?,merged_at),shipping=NULL,updated_at=? WHERE id=?`,
 				nextState, update.Number, update.State, stamp(update.At), merged, stamp(s.now()), ticketID); err != nil {
 				return err

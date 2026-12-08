@@ -126,15 +126,80 @@ func (e *Engine) CheckPRs(ctx context.Context) error {
 		return err
 	}
 	var failures []error
+	rateLimited := false
+	checkedSingle := make(map[string]struct{}, len(open))
 	for _, listed := range open {
+		checkedSingle[listed.ID+"|"+strings.ToLower(listed.Repo)] = struct{}{}
 		if err := e.checkPR(ctx, listed); err != nil {
 			failures = append(failures, err)
 			if ghclient.IsRateLimit(err) || ctx.Err() != nil {
+				rateLimited = true
 				break
 			}
 		}
 	}
+	if !rateLimited && ctx.Err() == nil {
+		openPRs, err := e.Store.OpenTicketPRs(ctx)
+		if err != nil {
+			failures = append(failures, err)
+		} else {
+			for _, tpr := range openPRs {
+				if _, already := checkedSingle[tpr.TicketID+"|"+strings.ToLower(tpr.Repo)]; already {
+					continue
+				}
+				if err := e.checkTicketPR(ctx, tpr); err != nil {
+					failures = append(failures, err)
+					if ghclient.IsRateLimit(err) || ctx.Err() != nil {
+						break
+					}
+				}
+			}
+		}
+	}
 	return errors.Join(failures...)
+}
+
+func (e *Engine) checkTicketPR(ctx context.Context, tpr tickets.TicketPR) error {
+	listed, err := e.Store.Ticket(ctx, tpr.TicketID)
+	if err != nil {
+		if errors.Is(err, tickets.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	pr, err := e.FindPR(ctx, tpr.Repo, listed.Branch())
+	if err != nil {
+		return fmt.Errorf("job %s (%s): %w", listed.ID, tpr.Repo, err)
+	}
+	if pr == nil {
+		return nil
+	}
+	state := tickets.PROpen
+	switch {
+	case pr.Merged:
+		state = tickets.PRMerged
+	case pr.Closed:
+		state = tickets.PRClosed
+	}
+	at := pr.ChangedAt
+	if at.IsZero() {
+		at = e.now()
+	}
+	update := tickets.PRUpdate{Number: tpr.Number, State: state, At: at, OpenedAt: pr.OpenedAt}
+	if state == tickets.PRMerged && listed.State != tickets.StateCancelled {
+		update.Triggers = e.resolveOnMerge(ctx, e.currentFactory(), listed, pr.MergeSHA)
+	}
+	ticket, changed, err := e.Store.SetTicketPRState(ctx, listed.ID, tpr.Repo, tpr.Number, update)
+	if err != nil {
+		return fmt.Errorf("job %s (%s): %w", listed.ID, tpr.Repo, err)
+	}
+	if changed && state != tickets.PROpen {
+		fmt.Fprintf(e.Log, "machinist: job %s (%s): pull request #%d %s\n", ticket.ID, tpr.Repo, tpr.Number, state)
+		if ticket.State == tickets.StateDone && state == tickets.PRMerged && len(update.Triggers) > 0 {
+			e.deliverTriggersBestEffort(ctx, ticket.ID)
+		}
+	}
+	return nil
 }
 
 func (e *Engine) checkPR(ctx context.Context, listed tickets.Ticket) error {

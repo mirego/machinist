@@ -5,7 +5,7 @@ import { api, SignedOutError } from "./api.js";
 import { AgentBadges } from "./agent-badge.jsx";
 import { harnessList, labelList, waitingForRunner } from "./agents.js";
 import { State, relativeTime, useNow } from "./display.jsx";
-import { failureReason, formatDuration, isFinished, jobState, linkParts, mergeGate, noPullRequest, prLink, prState, sourceLink, sourceLinkText, stateLabels } from "./jobs.js";
+import { failureReason, formatDuration, isFinished, jobState, linkParts, mergeGate, noPullRequest, prLink, prState, sourceLink, sourceLinkText, stateLabels, ticketPRs } from "./jobs.js";
 import { RiskBadge } from "./risk-badge.jsx";
 import { jobHref } from "./routes.js";
 import { Source } from "./source-mark.jsx";
@@ -24,6 +24,25 @@ function PullRequest({ ticket, link }) {
     <a href={link} target="_blank" rel="noreferrer">#{ticket.pr_number}</a>
     {state && <> · {state}{ticket.pr_state_at && <> <time dateTime={ticket.pr_state_at}>{relativeTime(ticket.pr_state_at)}</time></>}</>}
   </span>;
+}
+
+// PullRequestsPanel lists all pull requests when a job spans multiple repositories.
+function PullRequestsPanel({ prs }) {
+  if (!prs || prs.length <= 1) return null;
+  const merged = prs.filter(p => p.state === "merged").length;
+  return <section className="panel" aria-labelledby="job-prs">
+    <h2 id="job-prs" className="label">Pull requests ({merged} of {prs.length} merged)</h2>
+    <ul className="job-prs-list">
+      {prs.map(pr => <li key={`${pr.repo}#${pr.number}`} className="job-prs-item">
+        <span className="job-prs-repo">{pr.repo}</span>
+        <a className="pr-chip" data-state={pr.state || undefined} href={pr.href} target="_blank" rel="noreferrer">
+          <span>#{pr.number}</span>
+          {pr.label && <span className="pr-chip-state">{pr.label}</span>}
+        </a>
+        {pr.state_at && <time className="job-prs-time" dateTime={pr.state_at}>{relativeTime(pr.state_at)}</time>}
+      </li>)}
+    </ul>
+  </section>;
 }
 
 // useRunsEvents reads events for every run in one logical execution, preserving
@@ -740,6 +759,7 @@ export function JobView({ detail, role = "admin", error = "", onRetry, retrying 
   const state = jobState(ticket, runs.some(run => run.status === "running"));
   const finished = isFinished(state);
   const canCancel = !finished || state === "needs_you";
+  const prs = ticketPRs(ticket);
   const pr = prLink(ticket);
   const original = sourceLink(ticket);
   const prompt = entries.find(entry => entry.kind === "request")?.body || "";
@@ -787,7 +807,7 @@ export function JobView({ detail, role = "admin", error = "", onRetry, retrying 
       <div><dt>Pipeline</dt><dd>{ticket.pipeline || ticket.preset || ticket.agent}</dd></div>
       {runsOn.length > 0 && <div><dt>Runs on</dt><dd><span className="runner-labels">{runsOn.map(label => <span key={label} className="runner-label">{label}</span>)}</span></dd></div>}
       {jobInputs.length > 0 && <div><dt>Inputs</dt><dd><span className="job-inputs">{jobInputs.map(([name, value]) => <span key={name} className="job-input"><code>{name}</code><span>{value}</span></span>)}</span></dd></div>}
-      <div><dt>Pull request</dt><dd>{pr ? <PullRequest ticket={ticket} link={pr} /> : noPullRequest(state)}</dd></div>
+      <div><dt>{prs.length > 1 ? "Pull requests" : "Pull request"}</dt><dd>{prs.length > 1 ? `${prs.filter(p => p.state === "merged").length} of ${prs.length} merged` : (prs.length === 1 ? <span className="job-pr-value"><a href={prs[0].href} target="_blank" rel="noreferrer">{prs[0].repo !== ticket.repo ? `${prs[0].repo}#${prs[0].number}` : `#${prs[0].number}`}</a>{prs[0].label && <> · {prs[0].label}{prs[0].state_at && <> <time dateTime={prs[0].state_at}>{relativeTime(prs[0].state_at)}</time></>}</>}</span> : (pr ? <PullRequest ticket={ticket} link={pr} /> : noPullRequest(state)))}</dd></div>
       {totalElapsed && <div><dt>Run time</dt><dd title="Combined run time across attempts, excluding wait time">{totalElapsed}</dd></div>}
       {totalSpend && <div><dt>Spend</dt><dd title={spendTitle(totalCostUnknown)}>{totalSpend}</dd></div>}
       <div><dt>Started by</dt><dd>{ticket.created_by}</dd></div>
@@ -799,6 +819,7 @@ export function JobView({ detail, role = "admin", error = "", onRetry, retrying 
       <h2 id="job-failure" className="label"><CircleAlert className="size-3.5" aria-hidden="true" />Why it failed</h2>
       <p className="prose"><Linked text={failure} /></p>
     </section>}
+    <PullRequestsPanel prs={prs} />
     <MergeGatePanel ticket={ticket} />
     {result && !failure && isFinished(state) && <section className="panel" aria-labelledby="job-result"><h2 id="job-result" className="label">Result</h2><p className="prose"><Linked text={result} /></p></section>}
     {prompt && <details className="panel prompt"><summary className="label">Prompt</summary><p className="prose">{prompt}</p></details>}

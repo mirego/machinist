@@ -228,7 +228,25 @@ CREATE TABLE IF NOT EXISTS pending_triggers (
   created_at TEXT NOT NULL,
   delivered_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_pending_triggers_undelivered ON pending_triggers(id) WHERE delivered_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_pending_triggers_parent ON pending_triggers(parent_ticket_id);`
+CREATE INDEX IF NOT EXISTS idx_pending_triggers_parent ON pending_triggers(parent_ticket_id);
+CREATE TABLE IF NOT EXISTS ticket_prs (
+  ticket_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  base_branch TEXT NOT NULL DEFAULT '',
+  pr_number INTEGER NOT NULL,
+  pr_state TEXT NOT NULL DEFAULT 'open',
+  pr_state_at TEXT,
+  pr_opened_at TEXT,
+  merged_at TEXT,
+  merge_sha TEXT NOT NULL DEFAULT '',
+  shipping TEXT,
+  merge_gate_decision TEXT NOT NULL DEFAULT '',
+  merge_gate_risk TEXT NOT NULL DEFAULT '',
+  merge_gate_reason TEXT NOT NULL DEFAULT '',
+  steward_retries INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(ticket_id, repo, pr_number));
+CREATE INDEX IF NOT EXISTS idx_ticket_prs_ticket ON ticket_prs(ticket_id);
+CREATE INDEX IF NOT EXISTS idx_ticket_prs_open ON ticket_prs(pr_state) WHERE pr_state IN ('', 'open');`
 
 type Store struct {
 	db      *sql.DB
@@ -294,6 +312,26 @@ type Ticket struct {
 	ParentTicketID string `json:"parent_ticket_id,omitempty"`
 	// MergeSHA is the merge commit SHA passed to a child job triggered on_merge.
 	MergeSHA string `json:"merge_sha,omitempty"`
+	// PRs lists all pull requests tracked for this job across one or more repositories.
+	PRs []TicketPR `json:"prs,omitempty"`
+}
+
+// TicketPR tracks one pull request opened by a job in a specific repository.
+type TicketPR struct {
+	TicketID          string     `json:"-"`
+	Repo              string     `json:"repo"`
+	BaseBranch        string     `json:"base_branch,omitempty"`
+	Number            int        `json:"number"`
+	State             string     `json:"state,omitempty"`
+	StateAt           *time.Time `json:"state_at,omitempty"`
+	OpenedAt          *time.Time `json:"opened_at,omitempty"`
+	MergedAt          *time.Time `json:"merged_at,omitempty"`
+	MergeSHA          string     `json:"merge_sha,omitempty"`
+	Shipping          string     `json:"shipping,omitempty"`
+	MergeGateDecision string     `json:"merge_gate_decision,omitempty"`
+	MergeGateRisk     string     `json:"merge_gate_risk,omitempty"`
+	MergeGateReason   string     `json:"merge_gate_reason,omitempty"`
+	StewardRetries    int        `json:"steward_retries,omitempty"`
 }
 
 // Gate is the persisted approval-gate state and decision history on a ticket.
@@ -439,6 +477,8 @@ type Transition struct {
 	// Triggers, when set, are persisted in the same transaction as the state
 	// transition for durable child-job creation.
 	Triggers []PendingTrigger
+	// PRs, when set, are upserted into ticket_prs in the same transaction.
+	PRs []TicketPR
 }
 
 // MergeGate is the merge gate's persisted judgment on a ticket's pull request.
@@ -805,11 +845,29 @@ func scanTicket(row scanner) (Ticket, error) {
 }
 
 func loadTicket(ctx context.Context, q querier, id string) (Ticket, error) {
-	return scanTicket(q.QueryRowContext(ctx, `SELECT `+ticketColumns+` FROM tickets WHERE id=?`, id))
+	ticket, err := scanTicket(q.QueryRowContext(ctx, `SELECT `+ticketColumns+` FROM tickets WHERE id=?`, id))
+	if err != nil {
+		return Ticket{}, err
+	}
+	prs, err := loadTicketPRs(ctx, q, id)
+	if err != nil {
+		return Ticket{}, err
+	}
+	ticket.PRs = prs
+	return ticket, nil
 }
 
 func (s *Store) loadTicketForUpdate(ctx context.Context, q querier, id string) (Ticket, error) {
-	return scanTicket(q.QueryRowContext(ctx, `SELECT `+ticketColumns+` FROM tickets WHERE id=?`+s.forUpdate(), id))
+	ticket, err := scanTicket(q.QueryRowContext(ctx, `SELECT `+ticketColumns+` FROM tickets WHERE id=?`+s.forUpdate(), id))
+	if err != nil {
+		return Ticket{}, err
+	}
+	prs, err := loadTicketPRs(ctx, q, id)
+	if err != nil {
+		return Ticket{}, err
+	}
+	ticket.PRs = prs
+	return ticket, nil
 }
 
 func (s *Store) Ticket(ctx context.Context, id string) (Ticket, error) {
@@ -1420,6 +1478,9 @@ func (s *Store) ListTicketsPage(ctx context.Context, filter TicketFilter) (Ticke
 		if err != nil {
 			return err
 		}
+		if err := attachTicketPRs(ctx, tx, found); err != nil {
+			return err
+		}
 
 		counts, sources, err := ticketSummary(ctx, tx, filter.Repo, filter.Source)
 		if err != nil {
@@ -1490,6 +1551,9 @@ func (s *Store) ListBoardTickets(ctx context.Context, filter TicketFilter, doneL
 		combined := make([]Ticket, 0, len(active)+len(done))
 		combined = append(combined, active...)
 		combined = append(combined, done...)
+		if err := attachTicketPRs(ctx, tx, combined); err != nil {
+			return err
+		}
 		page = TicketPage{
 			Tickets:   combined,
 			Total:     len(active) + doneTotal,
@@ -2038,6 +2102,34 @@ func applyTransition(ctx context.Context, q querier, ticket Ticket, transition T
 	if transition.MergeGate != nil {
 		if _, err := q.ExecContext(ctx, `UPDATE tickets SET merge_gate_decision=?,merge_gate_risk=?,merge_gate_reason=? WHERE id=?`,
 			transition.MergeGate.Decision, transition.MergeGate.Risk, transition.MergeGate.Reason, ticket.ID); err != nil {
+			return err
+		}
+	}
+	for _, pr := range transition.PRs {
+		if err := upsertTicketPR(ctx, q, ticket.ID, pr, now); err != nil {
+			return err
+		}
+	}
+	if transition.PRNumber != 0 && len(transition.PRs) == 0 {
+		prState := PROpen
+		if transition.MergedAt != nil {
+			prState = PRMerged
+		}
+		single := TicketPR{
+			Repo:       ticket.Repo,
+			BaseBranch: ticket.BaseBranch,
+			Number:     transition.PRNumber,
+			State:      prState,
+			OpenedAt:   transition.PROpenedAt,
+			MergedAt:   transition.MergedAt,
+			Shipping:   transition.Shipping,
+		}
+		if transition.MergeGate != nil {
+			single.MergeGateDecision = transition.MergeGate.Decision
+			single.MergeGateRisk = transition.MergeGate.Risk
+			single.MergeGateReason = transition.MergeGate.Reason
+		}
+		if err := upsertTicketPR(ctx, q, ticket.ID, single, now); err != nil {
 			return err
 		}
 	}

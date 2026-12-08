@@ -280,3 +280,26 @@ func TestInstalledSaysWhyTheAppCannotReachARepository(t *testing.T) {
 		t.Fatalf("url = %s", url)
 	}
 }
+
+func TestTokenForReposScopesToAllWorkspaceRepositories(t *testing.T) {
+	app, fake := newApp(t)
+	token, err := app.TokenForRepos(t.Context(), []string{"owner/repo", "owner/other", "OWNER/REPO"})
+	if err != nil || token != "ghs_scoped" {
+		t.Fatalf("token = %q, err = %v", token, err)
+	}
+	body := fake.tokenRequests[0]
+	if repositories, _ := json.Marshal(body["repositories"]); string(repositories) != `["repo","other"]` {
+		t.Fatalf("repositories = %s", repositories)
+	}
+}
+
+func TestTokenForReposRejectsEmptyAndCrossInstallationRepos(t *testing.T) {
+	app, fake := newApp(t)
+	if _, err := app.TokenForRepos(t.Context(), nil); err == nil {
+		t.Fatal("expected error for empty repo list")
+	}
+	fake.installed["other-org/app"] = 99
+	if _, err := app.TokenForRepos(t.Context(), []string{"owner/repo", "other-org/app"}); err == nil || !strings.Contains(err.Error(), "different GitHub App installation") {
+		t.Fatalf("err = %v", err)
+	}
+}

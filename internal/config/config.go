@@ -170,6 +170,11 @@ func (s Server) CheckpointRetention() time.Duration {
 type GitHub struct {
 	Handle       string   `yaml:"handle"`
 	Repositories []string `yaml:"repositories"`
+	// Workspaces maps a root workflow repository (owner/name) to additional
+	// child repositories (owner/name) that runs on that workspace may access.
+	// When github.app is configured, runs for a workspace receive a single
+	// installation token scoped to the root repository and all listed children.
+	Workspaces map[string][]string `yaml:"workspaces"`
 	// App, when set, gives each run a short-lived token for its repository
 	// alone, in place of a token on the runner.
 	App *GitHubApp `yaml:"app"`
@@ -192,6 +197,28 @@ func (g GitHub) StewardRetryLimit() int {
 		return DefaultStewardRetries
 	}
 	return *g.StewardRetries
+}
+
+// ScopeRepos returns the full list of repositories a run for repo should be
+// granted access to: repo itself followed by any child repositories configured
+// under github.workspaces[repo] (matched case-insensitively, deduplicated).
+func (g GitHub) ScopeRepos(repo string) []string {
+	repos := []string{repo}
+	seen := map[string]struct{}{strings.ToLower(repo): {}}
+	for root, children := range g.Workspaces {
+		if !strings.EqualFold(root, repo) {
+			continue
+		}
+		for _, child := range children {
+			lower := strings.ToLower(child)
+			if _, ok := seen[lower]; ok {
+				continue
+			}
+			seen[lower] = struct{}{}
+			repos = append(repos, child)
+		}
+	}
+	return repos
 }
 
 // GitHubApp names a GitHub App and the file that holds its private key. The key
@@ -843,6 +870,18 @@ func applyGitHubDefaults(github GitHub, base string) error {
 	if github.StewardRetries != nil {
 		if *github.StewardRetries < 0 || *github.StewardRetries > MaxStewardRetries {
 			return fmt.Errorf("github.steward_retries must be between 0 and %d", MaxStewardRetries)
+		}
+	}
+	for root, children := range github.Workspaces {
+		rootTrim := strings.TrimSpace(root)
+		if rootTrim == "" || !githubRepoPattern.MatchString(rootTrim) || strings.Contains(rootTrim, "..") {
+			return fmt.Errorf("github.workspaces: invalid root repository %q", root)
+		}
+		for _, child := range children {
+			childTrim := strings.TrimSpace(child)
+			if childTrim == "" || !githubRepoPattern.MatchString(childTrim) || strings.Contains(childTrim, "..") {
+				return fmt.Errorf("github.workspaces[%s]: invalid repository %q", root, child)
+			}
 		}
 	}
 	return applyAppDefaults(github.App, base)

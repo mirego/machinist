@@ -182,7 +182,10 @@ func New(machinistConfig config.Config, store *tickets.Store, loaded *factory.Fa
 	var identity engine.IdentityFinder
 	if app != nil {
 		client.WithToken(app.CachedToken)
-		tokens = app.Token
+		githubCfg := machinistConfig.GitHub
+		tokens = func(ctx context.Context, repository string) (string, error) {
+			return app.TokenForRepos(ctx, githubCfg.ScopeRepos(repository))
+		}
 		identity = func(ctx context.Context) (string, string, error) {
 			found, err := app.Identity(ctx)
 			return found.Name, found.Email, err

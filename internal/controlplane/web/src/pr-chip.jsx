@@ -10,6 +10,13 @@ export function PRChip({ ticket }) {
   const chip = prChip(ticket);
   if (!chip) return null;
   const Icon = icons[chip.state] || GitPullRequest;
+  if (chip.count > 1) {
+    return <span className="pr-chip" data-state={chip.state || undefined} title={chip.title} aria-label={`${chip.count} pull requests, ${chip.label}`}>
+      <Icon className="size-3.5" aria-hidden="true" />
+      <span>{chip.count} PRs</span>
+      {chip.label && <span className="pr-chip-state">{chip.label}</span>}
+    </span>;
+  }
   return <a className="pr-chip" data-state={chip.state || undefined} href={chip.href} target="_blank" rel="noreferrer" aria-label={`Pull request #${chip.number}${chip.label ? `, ${chip.label.toLowerCase()}` : ""}`}>
     <Icon className="size-3.5" aria-hidden="true" />
     <span>#{chip.number}</span>

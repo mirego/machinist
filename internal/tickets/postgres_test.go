@@ -533,11 +533,17 @@ func TestPostgresMigrationV10AddsPendingTriggersTable(t *testing.T) {
 }
 
 func TestPostgresMigrationV11AddsBaseBranchColumns(t *testing.T) {
-	last := postgresMigrations[len(postgresMigrations)-1]
-	if last.version != 11 {
-		t.Fatalf("latest postgres migration = v%d, want v11", last.version)
+	var v11 *postgresMigration
+	for i := range postgresMigrations {
+		if postgresMigrations[i].version == 11 {
+			v11 = &postgresMigrations[i]
+			break
+		}
 	}
-	joined := strings.Join(last.statements, "\n")
+	if v11 == nil {
+		t.Fatal("missing v11 postgres migration")
+	}
+	joined := strings.Join(v11.statements, "\n")
 	for _, want := range []string{
 		`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE automations ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT ''`,
@@ -545,6 +551,17 @@ func TestPostgresMigrationV11AddsBaseBranchColumns(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("v11 migration missing %q:\n%s", want, joined)
 		}
+	}
+}
+
+func TestPostgresMigrationV12AddsTicketPRsTable(t *testing.T) {
+	last := postgresMigrations[len(postgresMigrations)-1]
+	if last.version != 12 {
+		t.Fatalf("latest postgres migration = v%d, want v12", last.version)
+	}
+	joined := strings.Join(last.statements, "\n")
+	if !strings.Contains(joined, "CREATE TABLE IF NOT EXISTS ticket_prs") {
+		t.Fatalf("v12 migration missing ticket_prs table:\n%s", joined)
 	}
 }
 

@@ -13,7 +13,7 @@ import { copyText } from "@/lib/clipboard";
 
 // A runner sends a heartbeat every 30 seconds while it is running work.
 const onlineWindowMillis = 90_000;
-const kinds = { local: "Local", kubernetes: "Kubernetes", docker: "Docker" };
+const kinds = { local: "Local", kubernetes: "Kubernetes", docker: "Docker", "docker-sandbox": "Docker Sandbox" };
 
 export function runnerConfigSnippet(origin) {
   const controlPlane = origin && origin !== "null" ? origin : "http://localhost:7331";

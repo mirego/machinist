@@ -136,7 +136,10 @@ func (s *Server) Reload(ctx context.Context) (ReloadResult, error) {
 	var identity engine.IdentityFinder
 	if nextApp != nil {
 		s.client.WithToken(nextApp.CachedToken)
-		tokens = nextApp.Token
+		githubCfg := effectiveConfig.GitHub
+		tokens = func(ctx context.Context, repository string) (string, error) {
+			return nextApp.TokenForRepos(ctx, githubCfg.ScopeRepos(repository))
+		}
 		identity = func(ctx context.Context) (string, string, error) {
 			found, err := nextApp.Identity(ctx)
 			return found.Name, found.Email, err

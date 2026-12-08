@@ -92,6 +92,8 @@ func NewDaemon(runnerConfig config.Runner, executor Executor, log io.Writer) (*D
 		daemon.installed = harness.Installed(exec.LookPath)
 	case runnerConfig.Docker != nil && len(runnerConfig.Docker.Harnesses) > 0:
 		daemon.installed = append([]string(nil), runnerConfig.Docker.Harnesses...)
+	case runnerConfig.DockerSandbox != nil && len(runnerConfig.DockerSandbox.Harnesses) > 0:
+		daemon.installed = append([]string(nil), runnerConfig.DockerSandbox.Harnesses...)
 	default:
 		if prober, ok := executor.(harnessProber); ok {
 			found, probeErr := prober.ProbeHarnesses(context.Background())
@@ -260,6 +262,7 @@ func (d *Daemon) report(ctx context.Context, runID string, result runner.RunResu
 		GateDetails: result.GateDetails,
 		Checkpoint:  result.Checkpoint,
 		Triggers:    result.Triggers,
+		PRs:         result.PRs,
 	}
 	completion.Tokens, completion.Cost = protocol.Totals(result.Stages)
 	attemptTimeout := d.completionTimeout()

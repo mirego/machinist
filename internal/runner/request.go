@@ -100,6 +100,8 @@ type RunResult struct {
 	Checkpoint *protocol.Checkpoint `json:"checkpoint,omitempty"`
 	// Triggers lists downstream presets recorded by trigger steps during the run.
 	Triggers []protocol.TriggerRequest `json:"triggers,omitempty"`
+	// PRs lists pull requests recorded in protocol.PRsFile during the run.
+	PRs []protocol.ReportedPR `json:"prs,omitempty"`
 }
 
 // ValidRunID reports whether value has the form run_ and 24 hex characters.

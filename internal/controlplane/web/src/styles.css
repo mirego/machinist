@@ -189,6 +189,10 @@ a.source:hover span { text-decoration: underline; }
 .pr-chip[data-state="closed"] { background: var(--danger-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 24%, transparent); color: var(--danger); }
 .pr-chip[data-state]:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 45%, transparent); }
 .pr-chip-state { font-weight: 400; opacity: .85; }
+.job-prs-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.job-prs-item { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.job-prs-repo { font-family: var(--font-mono, ui-monospace, monospace); color: var(--foreground); }
+.job-prs-time { color: var(--muted-foreground); font-size: 12px; }
 
 /* Merge gate risk badge: subtle emerald (low), amber (medium), rose (high) pill. */
 .risk-badge { display: inline-flex; flex-shrink: 0; align-items: center; gap: 5px; border-radius: 999px; background: var(--muted); box-shadow: inset 0 0 0 1px var(--border); padding: 1px 8px 1px 7px; color: var(--muted-foreground); font-size: 11.5px; line-height: 17px; font-weight: 500; white-space: nowrap; }

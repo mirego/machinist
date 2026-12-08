@@ -765,6 +765,47 @@ func (e *Engine) Complete(ctx context.Context, runID string, completion protocol
 		if transition.State == tickets.StateFailed && len(completion.Patch) > 0 {
 			transition.Message = sentence(transition.Message) + " " + PatchSaved
 		}
+		if len(completion.PRs) > 0 && status == tickets.RunSucceeded {
+			now := e.now()
+			var anyOpen, anyMerged bool
+			for _, reported := range completion.PRs {
+				st := reported.State
+				if st == "" {
+					st = tickets.PROpen
+				}
+				tpr := tickets.TicketPR{
+					Repo:       reported.Repo,
+					BaseBranch: reported.BaseBranch,
+					Number:     reported.Number,
+					State:      st,
+					StateAt:    &now,
+					OpenedAt:   &now,
+				}
+				if st == tickets.PRMerged {
+					tpr.MergedAt = &now
+					anyMerged = true
+				} else if st == tickets.PROpen {
+					anyOpen = true
+				}
+				transition.PRs = append(transition.PRs, tpr)
+			}
+			if pr == nil && transition.State == tickets.StateDone {
+				if anyOpen {
+					transition.State = tickets.StatePRReady
+				} else if anyMerged && transition.MergedAt == nil {
+					transition.MergedAt = &now
+				}
+			}
+			// Also populate root PR if it wasn't found via findPR but was reported for ticket.Repo.
+			if transition.PRNumber == 0 {
+				for _, reported := range completion.PRs {
+					if strings.EqualFold(reported.Repo, ticket.Repo) && reported.Number > 0 {
+						transition.PRNumber = reported.Number
+						break
+					}
+				}
+			}
+		}
 		if pr != nil && ticket.PRNumber == 0 {
 			transition.FirstPR = e.firstPR(ticket, pr.Number)
 		}

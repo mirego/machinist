@@ -161,7 +161,15 @@ func (a *App) jwt() (string, error) {
 // that repository alone with Permissions. A run gets a new one, so it has the
 // whole hour.
 func (a *App) Token(ctx context.Context, repository string) (string, error) {
-	minted, err := a.mint(ctx, repository)
+	minted, err := a.mint(ctx, []string{repository})
+	return minted.value, err
+}
+
+// TokenForRepos returns a new token scoped to all repositories (each as
+// owner/name) with Permissions. Every repository must belong to the same
+// GitHub App installation.
+func (a *App) TokenForRepos(ctx context.Context, repositories []string) (string, error) {
+	minted, err := a.mint(ctx, repositories)
 	return minted.value, err
 }
 
@@ -174,7 +182,7 @@ func (a *App) CachedToken(ctx context.Context, repository string) (string, error
 	if ok && cached.expires.Sub(a.now()) > cacheMargin {
 		return cached.value, nil
 	}
-	minted, err := a.mint(ctx, repository)
+	minted, err := a.mint(ctx, []string{repository})
 	if err != nil {
 		return "", err
 	}
@@ -184,30 +192,55 @@ func (a *App) CachedToken(ctx context.Context, repository string) (string, error
 	return minted.value, nil
 }
 
-func (a *App) mint(ctx context.Context, repository string) (token, error) {
-	if !repositoryPattern.MatchString(repository) {
-		return token{}, fmt.Errorf("invalid repository %q", repository)
+func (a *App) mint(ctx context.Context, repositories []string) (token, error) {
+	if len(repositories) == 0 {
+		return token{}, errors.New("at least one repository is required")
 	}
-	_, name, _ := strings.Cut(repository, "/")
-	installation, err := a.installation(ctx, repository)
-	if err != nil {
-		return token{}, err
+	var installation int64
+	names := make([]string, 0, len(repositories))
+	seen := make(map[string]struct{}, len(repositories))
+	uniqueRepos := make([]string, 0, len(repositories))
+	for _, repository := range repositories {
+		if !repositoryPattern.MatchString(repository) {
+			return token{}, fmt.Errorf("invalid repository %q", repository)
+		}
+		lower := strings.ToLower(repository)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		uniqueRepos = append(uniqueRepos, repository)
+
+		inst, err := a.installation(ctx, repository)
+		if err != nil {
+			return token{}, err
+		}
+		if installation == 0 {
+			installation = inst
+		} else if inst != installation {
+			return token{}, fmt.Errorf("repository %s belongs to a different GitHub App installation than %s", repository, uniqueRepos[0])
+		}
+		_, name, _ := strings.Cut(repository, "/")
+		names = append(names, name)
 	}
-	request := map[string]any{"repositories": []string{name}, "permissions": Permissions}
+	label := strings.Join(uniqueRepos, ", ")
+	request := map[string]any{"repositories": names, "permissions": Permissions}
 	var reply struct {
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
 	status, err := a.call(ctx, http.MethodPost, "/app/installations/"+strconv.FormatInt(installation, 10)+"/access_tokens", request, &reply)
 	if status == http.StatusNotFound || status == http.StatusUnprocessableEntity {
-		// The app was removed from the repository, or lost a permission.
-		a.forget(repository)
+		// The app was removed from a repository, or lost a permission.
+		for _, repository := range uniqueRepos {
+			a.forget(repository)
+		}
 	}
 	if err != nil {
-		return token{}, fmt.Errorf("get a token for %s: %w", repository, err)
+		return token{}, fmt.Errorf("get a token for %s: %w", label, err)
 	}
 	if reply.Token == "" {
-		return token{}, fmt.Errorf("get a token for %s: GitHub returned no token", repository)
+		return token{}, fmt.Errorf("get a token for %s: GitHub returned no token", label)
 	}
 	return token{value: reply.Token, expires: reply.ExpiresAt}, nil
 }

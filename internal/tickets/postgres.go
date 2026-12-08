@@ -360,6 +360,29 @@ var postgresMigrations = []postgresMigration{
 			`ALTER TABLE automations ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT ''`,
 		},
 	},
+	{
+		version: 12,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS ticket_prs (
+  ticket_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  base_branch TEXT NOT NULL DEFAULT '',
+  pr_number INTEGER NOT NULL,
+  pr_state TEXT NOT NULL DEFAULT 'open',
+  pr_state_at TEXT,
+  pr_opened_at TEXT,
+  merged_at TEXT,
+  merge_sha TEXT NOT NULL DEFAULT '',
+  shipping TEXT,
+  merge_gate_decision TEXT NOT NULL DEFAULT '',
+  merge_gate_risk TEXT NOT NULL DEFAULT '',
+  merge_gate_reason TEXT NOT NULL DEFAULT '',
+  steward_retries INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(ticket_id, repo, pr_number))`,
+			`CREATE INDEX IF NOT EXISTS idx_ticket_prs_ticket ON ticket_prs(ticket_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_ticket_prs_open ON ticket_prs(pr_state) WHERE pr_state IN ('', 'open')`,
+		},
+	},
 }
 
 func postgresMaxOpenConns() (int, error) {
