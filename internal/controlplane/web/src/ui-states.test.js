@@ -343,7 +343,7 @@ test("TeamPage and AccountPage lock sibling inputs with spinners, wrap tables in
 
   // Tables are wrapped in .table-scroll and selects use shared .select-field wrapper.
   assert.ok(document.querySelector(".table-scroll table.data-table"), "Members table wrapped in .table-scroll");
-  assert.equal(document.querySelectorAll(".select-field select.field-control").length, 5, "invite selects and member role selects use <Select>");
+  assert.equal(document.querySelectorAll(".select-field select.field-control").length, 6, "add-user, invite, and member role selects use <Select>");
 
   // Creating invite disables sibling inputs and shows spinner + Creating.
   await act(async () => setValue(document.querySelector("#invite-target-value"), "newdev"));

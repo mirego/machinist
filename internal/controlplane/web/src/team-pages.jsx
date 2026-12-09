@@ -105,7 +105,10 @@ export function AccountPage({ me, onSignedOut }) {
   }
 
   const user = me?.user;
-  const label = user ? (user.name || user.github_login) : (me?.token_name || "Signed-in session");
+  const label = user ? (user.name || user.github_login || user.email) : (me?.token_name || "Signed-in session");
+  const userSubline = user
+    ? [user.github_login ? `@${user.github_login}` : "", user.email || ""].filter(Boolean).join(" · ")
+    : "";
 
   return <>
     <SettingsHead
@@ -123,7 +126,7 @@ export function AccountPage({ me, onSignedOut }) {
             <strong>{label}</strong>
             <span className={roleBadgeClass(me?.role)}>{displayRole(me?.role)}</span>
           </div>
-          {user && <p className="ticket-meta">@{user.github_login}{user.email ? ` · ${user.email}` : ""}</p>}
+          {user && userSubline && <p className="ticket-meta">{userSubline}</p>}
           {!user && <p className="ticket-meta">Signed in with workspace operator token <code>{me?.token_name}</code></p>}
         </div>
       </div>
@@ -174,6 +177,9 @@ export function TeamPage({ onSignedOut }) {
   const loading = !data && !loadError;
   const [actionError, setActionError] = useState("");
   const [busyAction, setBusyAction] = useState(null);
+  const [memberEmail, setMemberEmail] = useState("");
+  const [memberRole, setMemberRole] = useState("member");
+  const [addingMember, setAddingMember] = useState(false);
   const [targetType, setTargetType] = useState("github");
   const [targetValue, setTargetValue] = useState("");
   const [inviteRole, setInviteRole] = useState("member");
@@ -200,6 +206,24 @@ export function TeamPage({ onSignedOut }) {
       else setActionError(failure.message);
     } finally {
       setBusyAction(null);
+    }
+  }
+
+  async function addMember(event) {
+    event.preventDefault();
+    const email = memberEmail.trim();
+    if (!email || addingMember) return;
+    setAddingMember(true);
+    setActionError("");
+    try {
+      await api("/api/v1/team/members", { method: "POST", body: { email, role: memberRole } });
+      setMemberEmail("");
+      await reload();
+    } catch (failure) {
+      if (failure instanceof SignedOutError) onSignedOut?.();
+      else setActionError(failure.message);
+    } finally {
+      setAddingMember(false);
     }
   }
 
@@ -286,6 +310,35 @@ export function TeamPage({ onSignedOut }) {
     {loadError && <ErrorBanner message={loadError} onRetry={retry} retrying={retrying} />}
     {actionError && <ErrorBanner message={actionError} />}
 
+    <section className="panel" aria-labelledby="team-add-member-heading">
+      <h2 id="team-add-member-heading" className="label"><UserPlus className="size-3.5" aria-hidden="true" /> Add user by email</h2>
+      <p className="page-note">Added emails can sign in directly with Google.</p>
+      <form className="team-add-member-form" onSubmit={addMember}>
+        <div className="team-invite-fields">
+          <label className="sr-only" htmlFor="add-member-email">Email address</label>
+          <input
+            id="add-member-email"
+            className="field-control"
+            type="email"
+            placeholder="alice@company.com"
+            value={memberEmail}
+            onChange={e => setMemberEmail(e.target.value)}
+            disabled={addingMember}
+          />
+          <label className="sr-only" htmlFor="add-member-role">Role</label>
+          <Select id="add-member-role" value={memberRole} onChange={setMemberRole} disabled={addingMember}>
+            <option value="member">Member</option>
+            <option value="viewer">Viewer</option>
+            <option value="admin">Admin</option>
+          </Select>
+          <Button type="submit" disabled={addingMember || !memberEmail.trim()} aria-busy={addingMember || undefined}>
+            {addingMember && <LoaderCircle className="size-4 state-working" aria-hidden="true" />}
+            {addingMember ? "Adding" : "Add user"}
+          </Button>
+        </div>
+      </form>
+    </section>
+
     <section className="panel" aria-labelledby="team-invite-heading">
       <h2 id="team-invite-heading" className="label"><UserPlus className="size-3.5" aria-hidden="true" /> Invite member</h2>
       <form className="team-invite-form" onSubmit={createInvite}>
@@ -333,7 +386,7 @@ export function TeamPage({ onSignedOut }) {
     <section className="panel" aria-labelledby="team-members-heading">
       <h2 id="team-members-heading" className="label"><Shield className="size-3.5" aria-hidden="true" /> Members</h2>
       {loading && <TeamMembersSkeleton />}
-      {members && members.length === 0 && <p className="page-note">No GitHub team members yet. Create an invite above or configure <code>auth.bootstrap_admin</code>.</p>}
+      {members && members.length === 0 && <p className="page-note">No team members yet. Add a user above, create an invite, or configure <code>auth.bootstrap_admin</code>.</p>}
       {members && members.length > 0 && <div className="table-scroll">
         <table className="data-table">
           <thead>
@@ -346,20 +399,24 @@ export function TeamPage({ onSignedOut }) {
               const rowBusy = busyAction?.id === member.id;
               const updatingRole = rowBusy && busyAction.kind === "role";
               const togglingStatus = rowBusy && (busyAction.kind === "disable" || busyAction.kind === "enable");
-              return <tr key={member.id} data-member={member.github_login || member.id}>
+              const memberKey = member.github_login || member.email || member.id;
+              const primaryLabel = member.name || member.github_login || member.email || member.id;
+              const metaParts = [member.github_login ? `@${member.github_login}` : "", member.email || ""].filter(Boolean);
+              const metaLine = metaParts.join(" · ");
+              return <tr key={member.id} data-member={memberKey}>
                 <td>
                   <div className="team-member-cell">
                     {member.avatar_url && <img className="team-avatar" src={member.avatar_url} alt="" width="24" height="24" />}
                     <div>
-                      <strong>{member.name || member.github_login}</strong>
-                      <div className="ticket-meta">@{member.github_login}{member.email ? ` · ${member.email}` : ""}</div>
+                      <strong>{primaryLabel}</strong>
+                      {metaLine && metaLine !== primaryLabel && <div className="ticket-meta">{metaLine}</div>}
                     </div>
                   </div>
                 </td>
                 <td>
                   <div className="team-role-cell">
                     <Select
-                      aria-label={`Role for ${member.github_login || member.id}`}
+                      aria-label={`Role for ${memberKey}`}
                       aria-busy={updatingRole || undefined}
                       className="role-select"
                       value={member.role}

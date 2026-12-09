@@ -214,7 +214,7 @@ function App() {
   if (!session.signedIn) return <SignIn authStatus={authStatus} error={bootError} onRetry={checkSession} onSignedIn={checkSession} />;
   const active = route.view === "job" || route.view === "new" ? "jobs" : route.view;
   const user = session.me?.user;
-  const handle = user ? `@${user.github_login}` : session.me?.token_name;
+  const handle = user ? (user.github_login ? `@${user.github_login}` : (user.email || user.name)) : session.me?.token_name;
 
   return <div className="app-shell">
     <aside className="app-sidebar">

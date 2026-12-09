@@ -7,9 +7,9 @@ import { api, SignedOutError } from "./api.js";
 
 const oauthErrorMessages = {
   disabled: "Your account has been disabled. Contact an administrator to regain access.",
-  not_invited: "Your GitHub account is not invited to this Machinist instance. Ask an admin for an invite link.",
-  oauth_denied: "GitHub sign-in was cancelled.",
-  oauth_failed: "GitHub sign-in could not be completed. Please try again.",
+  not_invited: "Your account is not invited to this Machinist instance. Ask an admin to add you or send an invite link.",
+  oauth_denied: "Sign-in was cancelled.",
+  oauth_failed: "Sign-in could not be completed. Please try again.",
 };
 
 function parseHashError(hash) {
@@ -42,6 +42,8 @@ export function SignIn({ authStatus = { methods: [], token_signin_enabled: true 
   const [pending, setPending] = useState(false);
 
   const githubEnabled = Array.isArray(authStatus.methods) && authStatus.methods.includes("github");
+  const googleEnabled = Array.isArray(authStatus.methods) && authStatus.methods.includes("google");
+  const oauthEnabled = githubEnabled || googleEnabled;
   const tokenEnabled = Boolean(authStatus.token_signin_enabled);
 
   // Re-sync the banner only when the boot error prop itself changes. Local
@@ -107,20 +109,24 @@ export function SignIn({ authStatus = { methods: [], token_signin_enabled: true 
     }
   }
 
-  const startHref = buildOAuthStartURL(invite?.start_url, window.location.hash);
+  const githubStartHref = buildOAuthStartURL(invite?.start_url === "/auth/github/start" ? invite.start_url : "/auth/github/start", window.location.hash);
+  const googleStartHref = buildOAuthStartURL(invite?.start_url === "/auth/google/start" ? invite.start_url : "/auth/google/start", window.location.hash);
 
   return <main className="sign-in">
     <div className="sign-in-card">
       <Brand />
       {preparingInvite && <p className="sign-in-invite">Checking invite link…</p>}
       {invite && <p className="sign-in-invite" role="status">
-        You have been invited as <strong>{invite.role}</strong>. Continue with GitHub to accept.
+        You have been invited as <strong>{invite.role}</strong>. Continue below to accept.
       </p>}
-      {githubEnabled && <a className="sign-in-oauth-btn" href={startHref}>Continue with GitHub</a>}
-      {githubEnabled && tokenEnabled && <div className="sign-in-divider"><span>or sign in with a token</span></div>}
+      {oauthEnabled && <div className="sign-in-oauth-list">
+        {googleEnabled && <a className="sign-in-oauth-btn sign-in-google-btn" href={googleStartHref}>Continue with Google</a>}
+        {githubEnabled && <a className="sign-in-oauth-btn" href={githubStartHref}>Continue with GitHub</a>}
+      </div>}
+      {oauthEnabled && tokenEnabled && <div className="sign-in-divider"><span>or sign in with a token</span></div>}
       {tokenEnabled && <form onSubmit={submit}>
         <label className="field-label" htmlFor="token">Token</label>
-        <input id="token" className="field-control" type="password" autoComplete="current-password" autoFocus={!githubEnabled} aria-describedby="token-hint" value={token} onChange={event => setToken(event.target.value)} disabled={pending} />
+        <input id="token" className="field-control" type="password" autoComplete="current-password" autoFocus={!oauthEnabled} aria-describedby="token-hint" value={token} onChange={event => setToken(event.target.value)} disabled={pending} />
         <p id="token-hint" className="field-hint sign-in-hint">Create a token with <code>machinist token create &lt;name&gt;</code>.</p>
         <Button type="submit" disabled={pending || !token.trim()} aria-busy={pending || undefined}>
           {pending && <LoaderCircle className="size-4 state-working" aria-hidden="true" />}

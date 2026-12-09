@@ -585,6 +585,7 @@ a.source:hover span { text-decoration: underline; }
 .sign-in .brand { padding: 0 0 24px; }
 .sign-in .form-error, .sign-in .page-error { margin-top: 12px; }
 .sign-in form button { margin-top: 16px; }
+.sign-in-oauth-list { display: flex; flex-direction: column; gap: 10px; }
 .sign-in-oauth-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 38px; border-radius: 8px; background: var(--foreground); color: var(--background); font-size: 14px; font-weight: 500; text-decoration: none; transition: opacity .15s ease; }
 .sign-in-oauth-btn:hover { opacity: .9; }
 .sign-in-invite { margin: 0 0 16px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--muted); font-size: 13px; line-height: 1.45; }

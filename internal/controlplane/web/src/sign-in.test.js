@@ -59,6 +59,19 @@ test("GitHub OAuth mode hides token input and prepares fragment invites", { time
   assert.match(document.querySelector('[role="status"]').textContent, /invited as member/);
 });
 
+test("Google OAuth mode shows Continue with Google button pointing to /auth/google/start", { timeout: 30000 }, async context => {
+  await mountSignIn(context, {
+    url: "http://localhost/#/jobs",
+    authStatus: { methods: ["google"], token_signin_enabled: false },
+    fetchImpl: async () => { throw new Error("unexpected fetch"); },
+  });
+  assert.equal(document.querySelector("#token"), null);
+  const googleLink = document.querySelector(".sign-in-google-btn");
+  assert.ok(googleLink);
+  assert.equal(googleLink.textContent, "Continue with Google");
+  assert.equal(googleLink.getAttribute("href"), "/auth/google/start?return_to=%2F%23%2Fjobs");
+});
+
 test("SignIn shows friendly error banners for OAuth denial reasons", { timeout: 30000 }, async context => {
   await mountSignIn(context, {
     url: "http://localhost/#/sign-in?error=not_invited",
