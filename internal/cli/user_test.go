@@ -67,4 +67,13 @@ func TestUserCLILifecycle(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "enabled alice") {
 		t.Fatalf("enable alice code=%d out=%q err=%q", code, out, errOut)
 	}
+
+	out, errOut, code = runCLI("user", "add", "carol@example.com", "--role", "viewer")
+	if code != 0 || !strings.Contains(out, "added carol@example.com") || !strings.Contains(out, "as viewer") {
+		t.Fatalf("user add code=%d out=%q err=%q", code, out, errOut)
+	}
+	out, errOut, code = runCLI("user", "set-role", "carol@example.com", "member")
+	if code != 0 || !strings.Contains(out, "carol@example.com") || !strings.Contains(out, "role to member") {
+		t.Fatalf("set-role by email code=%d out=%q err=%q", code, out, errOut)
+	}
 }

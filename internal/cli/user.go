@@ -14,6 +14,31 @@ import (
 func newUserCommand(options *commandOptions) *cobra.Command {
 	root := &cobra.Command{Use: "user", Short: "Manage team members"}
 
+	var addRole string
+	addCmd := &cobra.Command{
+		Use:   "add <email>",
+		Short: "Add a team member by email so they can sign in with Google",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(command *cobra.Command, args []string) error {
+			store, err := openTokenStore(options)
+			if err != nil {
+				return err
+			}
+			defer store.Close()
+			user, err := store.AddUserByEmail(command.Context(), args[0], strings.TrimSpace(addRole), "cli")
+			if errors.Is(err, tickets.ErrInviteConflict) {
+				return errors.New("a user with that email already exists")
+			}
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(options.stdout, "added %s (%s) as %s\n", user.Email, user.ID, user.Role)
+			return nil
+		},
+	}
+	addCmd.Flags().StringVar(&addRole, "role", tickets.UserRoleMember, "role for the user: admin, member, or viewer")
+	root.AddCommand(addCmd)
+
 	root.AddCommand(&cobra.Command{
 		Use:   "list",
 		Short: "List team members",
@@ -36,14 +61,14 @@ func newUserCommand(options *commandOptions) *cobra.Command {
 					status = "disabled"
 				}
 				fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					u.ID, u.GitHubLogin, dashIfEmpty(u.Name), dashIfEmpty(u.Email), u.Role, status, displayTime(u.LastSeenAt), u.CreatedAt.Format(time.RFC3339))
+					u.ID, dashIfEmpty(u.GitHubLogin), dashIfEmpty(u.Name), dashIfEmpty(u.Email), u.Role, status, displayTime(u.LastSeenAt), u.CreatedAt.Format(time.RFC3339))
 			}
 			return table.Flush()
 		},
 	})
 
 	root.AddCommand(&cobra.Command{
-		Use:   "set-role <id-or-github-login> <role>",
+		Use:   "set-role <id-login-or-email> <role>",
 		Short: "Change a team member's role (admin, member, or viewer)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(command *cobra.Command, args []string) error {
@@ -67,13 +92,13 @@ func newUserCommand(options *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(options.stdout, "updated %s (%s) role to %s\n", updated.GitHubLogin, updated.ID, updated.Role)
+			fmt.Fprintf(options.stdout, "updated %s (%s) role to %s\n", displayUserLabel(updated), updated.ID, updated.Role)
 			return nil
 		},
 	})
 
 	root.AddCommand(&cobra.Command{
-		Use:   "disable <id-or-github-login>",
+		Use:   "disable <id-login-or-email>",
 		Short: "Disable a team member and revoke all their sessions",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
@@ -94,13 +119,13 @@ func newUserCommand(options *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(options.stdout, "disabled %s (%s)\n", updated.GitHubLogin, updated.ID)
+			fmt.Fprintf(options.stdout, "disabled %s (%s)\n", displayUserLabel(updated), updated.ID)
 			return nil
 		},
 	})
 
 	root.AddCommand(&cobra.Command{
-		Use:   "enable <id-or-github-login>",
+		Use:   "enable <id-login-or-email>",
 		Short: "Re-enable a disabled team member",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
@@ -121,12 +146,22 @@ func newUserCommand(options *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(options.stdout, "enabled %s (%s)\n", updated.GitHubLogin, updated.ID)
+			fmt.Fprintf(options.stdout, "enabled %s (%s)\n", displayUserLabel(updated), updated.ID)
 			return nil
 		},
 	})
 
 	return root
+}
+
+func displayUserLabel(u tickets.User) string {
+	if u.GitHubLogin != "" {
+		return u.GitHubLogin
+	}
+	if u.Email != "" {
+		return u.Email
+	}
+	return u.ID
 }
 
 func dashIfEmpty(s string) string {
