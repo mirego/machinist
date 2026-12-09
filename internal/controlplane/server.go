@@ -73,6 +73,9 @@ type Server struct {
 	auditLog               *auditLogger
 	githubOAuthBase        string
 	githubAPIBase          string
+	googleAuthURL          string
+	googleTokenURL         string
+	googleUserInfoURL      string
 	oauthHTTPClient        *http.Client
 	githubCache            githubLookupCache
 	githubSem              chan struct{}
@@ -307,12 +310,12 @@ func validateAuthStartup(cfg config.Config) error {
 			return fmt.Errorf("refusing to start on Cloud Run (K_SERVICE=%q) without server.public_url (set server.public_url or auth.allow_token_only_public: true)", svc)
 		}
 	}
-	if isPublicNonLoopback(cfg.Server.PublicURL) && !cfg.Auth.GitHub.Enabled && !cfg.Auth.AllowTokenOnlyPublic {
-		return fmt.Errorf("refusing to start on non-loopback server.public_url %q without auth.github.enabled: true (set auth.allow_token_only_public: true only if you intentionally want token-only public auth)", cfg.Server.PublicURL)
+	if isPublicNonLoopback(cfg.Server.PublicURL) && !cfg.Auth.OAuthEnabled() && !cfg.Auth.AllowTokenOnlyPublic {
+		return fmt.Errorf("refusing to start on non-loopback server.public_url %q without an OAuth provider enabled (auth.github.enabled or auth.google.enabled; set auth.allow_token_only_public: true only if you intentionally want token-only public auth)", cfg.Server.PublicURL)
 	}
-	if cfg.Auth.GitHub.Enabled {
+	if cfg.Auth.OAuthEnabled() {
 		if cfg.Server.PublicURL == "" {
-			return errors.New("server.public_url is required when auth.github.enabled is true")
+			return errors.New("server.public_url is required when OAuth sign-in is enabled")
 		}
 		if err := cfg.Auth.CheckCredentials(); err != nil {
 			return err
@@ -605,6 +608,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/auth/status", s.authStatus)
 	mux.HandleFunc("GET /auth/github/start", s.githubOAuthStart)
 	mux.HandleFunc("GET /auth/github/callback", s.githubOAuthCallback)
+	mux.HandleFunc("GET /auth/google/start", s.googleOAuthStart)
+	mux.HandleFunc("GET /auth/google/callback", s.googleOAuthCallback)
 	mux.HandleFunc("POST /api/v1/invites/prepare", s.prepareInvite)
 	mux.HandleFunc("/mcp", s.handleMCP)
 	mux.HandleFunc("POST /api/v1/session", s.signIn)
@@ -654,6 +659,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/tokens/{name}/regenerate", s.requireToken(s.regenerateToken))
 	mux.HandleFunc("DELETE /api/v1/tokens/{name}", s.requireToken(s.revokeToken))
 	mux.HandleFunc("GET /api/v1/team/members", s.requireToken(s.listTeamMembers))
+	mux.HandleFunc("POST /api/v1/team/members", s.requireToken(s.createTeamMember))
 	mux.HandleFunc("PATCH /api/v1/team/members/{id}", s.requireToken(s.updateTeamMember))
 	mux.HandleFunc("GET /api/v1/team/invites", s.requireToken(s.listTeamInvites))
 	mux.HandleFunc("POST /api/v1/team/invites", s.requireToken(s.createTeamInvite))

@@ -405,3 +405,196 @@ func TestOAuthCallbackRejectsReplayAndStateMismatch(t *testing.T) {
 		t.Fatalf("replay = %d loc=%q", replayRec.Code, replayRec.Header().Get("Location"))
 	}
 }
+
+type fakeGoogleOAuth struct {
+	mu           sync.Mutex
+	server       *httptest.Server
+	expectedPKCE string
+	userinfo     map[string]any
+}
+
+func newFakeGoogleOAuth(t *testing.T) *fakeGoogleOAuth {
+	t.Helper()
+	fg := &fakeGoogleOAuth{}
+	fg.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = r.ParseForm()
+			fg.mu.Lock()
+			expected := fg.expectedPKCE
+			fg.mu.Unlock()
+			if expected != "" && pkceS256Challenge(r.FormValue("code_verifier")) != expected {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "ya29_ephemeral_google_token"})
+		case "/userinfo":
+			if r.Header.Get("Authorization") != "Bearer ya29_ephemeral_google_token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			fg.mu.Lock()
+			u := fg.userinfo
+			fg.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(u)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(fg.server.Close)
+	return fg
+}
+
+func (fg *fakeGoogleOAuth) setIdentity(sub, email, name, picture string, verified bool) {
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	fg.userinfo = map[string]any{
+		"sub":            sub,
+		"email":          email,
+		"email_verified": verified,
+		"name":           name,
+		"picture":        picture,
+	}
+}
+
+func TestGoogleOAuthAndPreAddedEmailList(t *testing.T) {
+	fakegh.Install(t, testConfig().GitHub.Handle)
+	store := openTestStore(t)
+	google := newFakeGoogleOAuth(t)
+	logs := &bytes.Buffer{}
+
+	cfg := testConfig()
+	cfg.Server.PublicURL = "https://machinist.example.com"
+	cfg.Auth.Google.Enabled = true
+	cfg.Auth.Google.ClientID = "google-client-id"
+	cfg.Auth.Google.ClientSecret = "google-client-secret"
+
+	srv, err := New(cfg, store, testFactory(), "v1.2.3", logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.googleAuthURL = google.server.URL + "/auth"
+	srv.googleTokenURL = google.server.URL + "/token"
+	srv.googleUserInfoURL = google.server.URL + "/userinfo"
+	srv.oauthHTTPClient = google.server.Client()
+	srv.authLimiter = newIPRateLimiter(1000, 1000, 1000, nil)
+	h := srv.Handler()
+
+	doGoogleLogin := func(returnTo string) (*http.Response, *http.Cookie) {
+		t.Helper()
+		startPath := "/auth/google/start"
+		if returnTo != "" {
+			startPath += "?return_to=" + url.QueryEscape(returnTo)
+		}
+		startReq := httptest.NewRequest(http.MethodGet, startPath, nil)
+		startReq.Host = "machinist.example.com"
+		startRec := httptest.NewRecorder()
+		h.ServeHTTP(startRec, startReq)
+		startResp := startRec.Result()
+		if startResp.StatusCode != http.StatusFound {
+			t.Fatalf("google start status = %d: %s", startResp.StatusCode, startRec.Body.String())
+		}
+		loc, err := url.Parse(startResp.Header.Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		google.mu.Lock()
+		google.expectedPKCE = loc.Query().Get("code_challenge")
+		google.mu.Unlock()
+		var oauthC *http.Cookie
+		for _, c := range startResp.Cookies() {
+			if c.Name == secureOAuthCookie {
+				oauthC = c
+			}
+		}
+		if oauthC == nil {
+			t.Fatal("missing oauth cookie")
+		}
+		cbReq := httptest.NewRequest(http.MethodGet, "/auth/google/callback?code=g_code_1&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+		cbReq.Host = "machinist.example.com"
+		cbReq.AddCookie(oauthC)
+		cbRec := httptest.NewRecorder()
+		h.ServeHTTP(cbRec, cbReq)
+		cbResp := cbRec.Result()
+		var sessC *http.Cookie
+		for _, c := range cbResp.Cookies() {
+			if c.Name == secureSessionCookie && c.MaxAge > 0 {
+				sessC = c
+			}
+		}
+		return cbResp, sessC
+	}
+
+	// 1. /api/v1/auth/status advertises google.
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/status", nil)
+	statusReq.Host = "machinist.example.com"
+	statusRec := httptest.NewRecorder()
+	h.ServeHTTP(statusRec, statusReq)
+	var statusBody struct {
+		Authenticated bool     `json:"authenticated"`
+		Methods       []string `json:"methods"`
+		TokenEnabled  bool     `json:"token_signin_enabled"`
+	}
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &statusBody); err != nil {
+		t.Fatal(err)
+	}
+	if statusBody.Authenticated || len(statusBody.Methods) != 1 || statusBody.Methods[0] != "google" || statusBody.TokenEnabled {
+		t.Fatalf("auth/status = %+v", statusBody)
+	}
+
+	// 2. Unlisted Google user is rejected with not_invited.
+	google.setIdentity("g-1", "alice@mirego.com", "Alice", "https://lh3.googleusercontent.com/a", true)
+	resp, sess := doGoogleLogin("")
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/#/sign-in?error=not_invited" || sess != nil {
+		t.Fatalf("unlisted google login: status=%d loc=%q sess=%v", resp.StatusCode, resp.Header.Get("Location"), sess)
+	}
+
+	// 3. Admin adds alice@mirego.com to the users list via POST /api/v1/team/members.
+	adminTok, err := store.CreateToken(t.Context(), "admin-op", tickets.RoleOperator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addReq := httptest.NewRequest(http.MethodPost, "/api/v1/team/members", strings.NewReader(`{"email":"alice@mirego.com","role":"member"}`))
+	addReq.Host = "machinist.example.com"
+	addReq.Header.Set("Authorization", "Bearer "+adminTok)
+	addRec := httptest.NewRecorder()
+	h.ServeHTTP(addRec, addReq)
+	if addRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/team/members = %d: %s", addRec.Code, addRec.Body.String())
+	}
+
+	// 4. Alice signs in with Google and gets a valid session with role=member.
+	resp, sess = doGoogleLogin("/#/jobs")
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/#/jobs" || sess == nil {
+		t.Fatalf("listed google login: status=%d loc=%q sess=%v", resp.StatusCode, resp.Header.Get("Location"), sess)
+	}
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+	meReq.Host = "machinist.example.com"
+	meReq.AddCookie(sess)
+	meRec := httptest.NewRecorder()
+	h.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("/api/v1/me = %d: %s", meRec.Code, meRec.Body.String())
+	}
+	var meBody struct {
+		AuthMethod string `json:"auth_method"`
+		Role       string `json:"role"`
+		User       struct {
+			Email string `json:"email"`
+			Name  string `json:"name"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meBody); err != nil {
+		t.Fatal(err)
+	}
+	if meBody.AuthMethod != "google" || meBody.Role != "member" || meBody.User.Email != "alice@mirego.com" || meBody.User.Name != "Alice" {
+		t.Fatalf("/api/v1/me body = %+v", meBody)
+	}
+	// Google access token must never be logged.
+	if strings.Contains(logs.String(), "ya29_ephemeral_google_token") {
+		t.Fatal("google access token leaked into logs")
+	}
+}

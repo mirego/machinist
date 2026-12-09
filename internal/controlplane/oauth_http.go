@@ -27,6 +27,10 @@ const (
 
 	defaultGitHubOAuthBase = "https://github.com"
 	defaultGitHubAPIBase   = "https://api.github.com"
+
+	defaultGoogleAuthURL     = "https://accounts.google.com/o/oauth2/v2/auth"
+	defaultGoogleTokenURL    = "https://oauth2.googleapis.com/token"
+	defaultGoogleUserInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
 )
 
 func oauthCookieName(cfg config.Config, r *http.Request) string {
@@ -93,6 +97,9 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	if cfg.Auth.GitHub.Enabled {
 		methods = append(methods, "github")
 	}
+	if cfg.Auth.Google.Enabled {
+		methods = append(methods, "google")
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated":        err == nil,
@@ -108,7 +115,7 @@ func (s *Server) getMe(w http.ResponseWriter, r *http.Request, _ string) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if p.AuthMethod == tickets.AuthMethodGitHub {
+	if p.Kind == "user" {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"auth_method": p.AuthMethod,
 			"role":        p.Role,
@@ -203,8 +210,8 @@ func (s *Server) prepareInvite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, errors.New("too many attempts; try again shortly"))
 		return
 	}
-	if !cfg.Auth.GitHub.Enabled {
-		writeError(w, http.StatusNotFound, errors.New("GitHub OAuth is not enabled on this instance"))
+	if !cfg.Auth.OAuthEnabled() {
+		writeError(w, http.StatusNotFound, errors.New("OAuth is not enabled on this instance"))
 		return
 	}
 	var req struct {
@@ -222,9 +229,15 @@ func (s *Server) prepareInvite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	// Persist invite_id in an OAuth transaction cookie so /auth/github/start
-	// picks it up without ever placing invite secrets in URLs or logs.
-	cookieSecret, err := s.store.CreateOAuthTransaction(r.Context(), "github", "", "", "/", inv.ID)
+	provider := "github"
+	startURL := "/auth/github/start"
+	if !cfg.Auth.GitHub.Enabled && cfg.Auth.Google.Enabled {
+		provider = "google"
+		startURL = "/auth/google/start"
+	}
+	// Persist invite_id in an OAuth transaction cookie so the OAuth start
+	// endpoint picks it up without ever placing invite secrets in URLs or logs.
+	cookieSecret, err := s.store.CreateOAuthTransaction(r.Context(), provider, "", "", "/", inv.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -239,7 +252,7 @@ func (s *Server) prepareInvite(w http.ResponseWriter, r *http.Request) {
 		"valid":       true,
 		"role":        inv.Role,
 		"target_hint": hint,
-		"start_url":   "/auth/github/start",
+		"start_url":   startURL,
 	})
 }
 
@@ -328,7 +341,7 @@ func (s *Server) githubOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tx, err := s.store.ConsumeOAuthTransaction(r.Context(), cookieSecret)
-	if err != nil || tx.State == "" || tx.PKCEVerifier == "" {
+	if err != nil || tx.Provider != "github" || tx.State == "" || tx.PKCEVerifier == "" {
 		s.audit(r, "auth.login.denied", "", "", "github", "denied", slog.String("reason", "invalid_transaction"))
 		http.Redirect(w, r, "/#/sign-in?error=oauth_failed", http.StatusFound)
 		return
@@ -514,5 +527,246 @@ func (s *Server) fetchGitHubOAuthProfile(ctx context.Context, cfg config.Config,
 		AvatarURL:      ghUser.AvatarURL,
 		PrimaryEmail:   primaryEmail,
 		VerifiedEmails: verifiedEmails,
+	}, nil
+}
+
+func (s *Server) googleOAuthStart(w http.ResponseWriter, r *http.Request) {
+	cfg := s.state().config
+	if !s.authLimiter.Allow(clientIP(r, cfg.Server.TrustedProxyHops)) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, errors.New("too many attempts; try again shortly"))
+		return
+	}
+	if !cfg.Auth.Google.Enabled {
+		writeError(w, http.StatusNotFound, errors.New("Google OAuth is not enabled on this instance"))
+		return
+	}
+	returnTo := sanitizeReturnTo(r.URL.Query().Get("return_to"))
+
+	// Preserve any invite_id staged by POST /api/v1/invites/prepare.
+	var inviteID string
+	if existing, ok := readOAuthCookie(cfg, r); ok {
+		if prepared, err := s.store.ConsumeOAuthTransaction(r.Context(), existing); err == nil && prepared.InviteID != "" {
+			inviteID = prepared.InviteID
+		}
+	}
+
+	state, err := randomBase64URL(32)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	verifier, err := randomBase64URL(32)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	cookieSecret, err := s.store.CreateOAuthTransaction(r.Context(), "google", state, verifier, returnTo, inviteID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.setOAuthCookie(w, r, cookieSecret, tickets.OAuthTransactionTTL)
+
+	authURL := s.googleAuthURL
+	if authURL == "" {
+		authURL = defaultGoogleAuthURL
+	}
+	callbackURL := strings.TrimRight(cfg.Server.PublicURL, "/") + "/auth/google/callback"
+	params := url.Values{
+		"client_id":             {cfg.Auth.Google.ClientID},
+		"redirect_uri":          {callbackURL},
+		"response_type":         {"code"},
+		"scope":                 {"openid email profile"},
+		"state":                 {state},
+		"code_challenge":        {pkceS256Challenge(verifier)},
+		"code_challenge_method": {"S256"},
+		"prompt":                {"select_account"},
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, authURL+"?"+params.Encode(), http.StatusFound)
+}
+
+func (s *Server) googleOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	cfg := s.state().config
+	if !s.authLimiter.Allow(clientIP(r, cfg.Server.TrustedProxyHops)) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, errors.New("too many attempts; try again shortly"))
+		return
+	}
+	if !cfg.Auth.Google.Enabled {
+		writeError(w, http.StatusNotFound, errors.New("Google OAuth is not enabled on this instance"))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	// Always clear the single-use OAuth transaction cookie.
+	cookieSecret, hasCookie := readOAuthCookie(cfg, r)
+	s.setOAuthCookie(w, r, "", -time.Second)
+
+	if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
+		if hasCookie {
+			_, _ = s.store.ConsumeOAuthTransaction(r.Context(), cookieSecret)
+		}
+		s.audit(r, "auth.login.denied", "", "", "google", "denied", slog.String("reason", "oauth_denied"))
+		http.Redirect(w, r, "/#/sign-in?error=oauth_denied", http.StatusFound)
+		return
+	}
+	if !hasCookie {
+		s.audit(r, "auth.login.denied", "", "", "google", "denied", slog.String("reason", "missing_transaction"))
+		http.Redirect(w, r, "/#/sign-in?error=oauth_failed", http.StatusFound)
+		return
+	}
+	tx, err := s.store.ConsumeOAuthTransaction(r.Context(), cookieSecret)
+	if err != nil || tx.Provider != "google" || tx.State == "" || tx.PKCEVerifier == "" {
+		s.audit(r, "auth.login.denied", "", "", "google", "denied", slog.String("reason", "invalid_transaction"))
+		http.Redirect(w, r, "/#/sign-in?error=oauth_failed", http.StatusFound)
+		return
+	}
+	gotState := r.URL.Query().Get("state")
+	if subtle.ConstantTimeCompare([]byte(gotState), []byte(tx.State)) != 1 {
+		s.audit(r, "auth.login.denied", "", "", "google", "denied", slog.String("reason", "state_mismatch"))
+		http.Redirect(w, r, "/#/sign-in?error=oauth_failed", http.StatusFound)
+		return
+	}
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	if code == "" {
+		s.audit(r, "auth.login.denied", "", "", "google", "denied", slog.String("reason", "missing_code"))
+		http.Redirect(w, r, "/#/sign-in?error=oauth_failed", http.StatusFound)
+		return
+	}
+
+	profile, err := s.fetchGoogleOAuthProfile(r.Context(), cfg, code, tx.PKCEVerifier)
+	if err != nil {
+		s.audit(r, "auth.login.denied", "", "", "google", "denied", slog.String("reason", "oauth_exchange_failed"))
+		http.Redirect(w, r, "/#/sign-in?error=oauth_failed", http.StatusFound)
+		return
+	}
+
+	resolved, err := s.store.ResolveGoogleLogin(r.Context(), profile, cfg.Auth.BootstrapAdmin, tx.InviteID)
+	if errors.Is(err, tickets.ErrUserDisabled) {
+		s.audit(r, "auth.login.denied", resolved.User.ID, resolved.User.Email, "google:"+profile.Email, "denied", slog.String("reason", "disabled"))
+		http.Redirect(w, r, "/#/sign-in?error=disabled", http.StatusFound)
+		return
+	}
+	if errors.Is(err, tickets.ErrNotInvited) {
+		s.audit(r, "auth.login.denied", "", profile.Email, "google:"+profile.Email, "denied", slog.String("reason", "not_invited"))
+		http.Redirect(w, r, "/#/sign-in?error=not_invited", http.StatusFound)
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	sessionSecret, _, err := s.store.CreateUserSessionWithMethod(r.Context(), resolved.User.ID, tickets.AuthMethodGoogle, r.UserAgent(), clientIP(r, cfg.Server.TrustedProxyHops))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.setSessionCookie(w, r, sessionSecret, sessionMaxAge)
+
+	actorName := resolved.User.Email
+	if actorName == "" {
+		actorName = resolved.User.Name
+	}
+	switch resolved.Outcome {
+	case "bootstrapped":
+		s.audit(r, "member.bootstrapped", resolved.User.ID, actorName, resolved.User.ID, "succeeded", slog.String("role", resolved.User.Role))
+	case "invited":
+		s.audit(r, "invite.accepted", resolved.User.ID, actorName, resolved.InviteID, "succeeded", slog.String("role", resolved.User.Role))
+	}
+	s.audit(r, "auth.login.succeeded", resolved.User.ID, actorName, resolved.User.ID, "succeeded", slog.String("method", "google"))
+
+	http.Redirect(w, r, sanitizeReturnTo(tx.ReturnTo), http.StatusFound)
+}
+
+func (s *Server) fetchGoogleOAuthProfile(ctx context.Context, cfg config.Config, code, pkceVerifier string) (tickets.GoogleProfile, error) {
+	httpClient := s.oauthHTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	tokenURL := s.googleTokenURL
+	if tokenURL == "" {
+		tokenURL = defaultGoogleTokenURL
+	}
+	userInfoURL := s.googleUserInfoURL
+	if userInfoURL == "" {
+		userInfoURL = defaultGoogleUserInfoURL
+	}
+
+	callbackURL := strings.TrimRight(cfg.Server.PublicURL, "/") + "/auth/google/callback"
+	form := url.Values{
+		"client_id":     {cfg.Auth.Google.ClientID},
+		"client_secret": {cfg.Auth.Google.ClientSecret},
+		"code":          {code},
+		"redirect_uri":  {callbackURL},
+		"grant_type":    {"authorization_code"},
+		"code_verifier": {pkceVerifier},
+	}
+	tokenReq, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return tickets.GoogleProfile{}, err
+	}
+	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokenReq.Header.Set("Accept", "application/json")
+	tokenReq.Header.Set("User-Agent", "machinist")
+
+	tokenResp, err := httpClient.Do(tokenReq)
+	if err != nil {
+		return tickets.GoogleProfile{}, err
+	}
+	defer tokenResp.Body.Close()
+	if tokenResp.StatusCode != http.StatusOK {
+		return tickets.GoogleProfile{}, fmt.Errorf("google token exchange status %d", tokenResp.StatusCode)
+	}
+	var tokenBody struct {
+		AccessToken string `json:"access_token"`
+		Error       string `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(tokenResp.Body, 64<<10)).Decode(&tokenBody); err != nil {
+		return tickets.GoogleProfile{}, err
+	}
+	if tokenBody.Error != "" || tokenBody.AccessToken == "" {
+		return tickets.GoogleProfile{}, errors.New("google token exchange returned no access_token")
+	}
+	// Access token is used strictly for the userinfo request below and
+	// immediately discarded when this function returns — never stored or logged.
+	accessToken := tokenBody.AccessToken
+
+	userReq, err := http.NewRequestWithContext(ctx, http.MethodGet, userInfoURL, nil)
+	if err != nil {
+		return tickets.GoogleProfile{}, err
+	}
+	userReq.Header.Set("Authorization", "Bearer "+accessToken)
+	userReq.Header.Set("Accept", "application/json")
+	userReq.Header.Set("User-Agent", "machinist")
+	userResp, err := httpClient.Do(userReq)
+	if err != nil {
+		return tickets.GoogleProfile{}, err
+	}
+	defer userResp.Body.Close()
+	if userResp.StatusCode != http.StatusOK {
+		return tickets.GoogleProfile{}, fmt.Errorf("google userinfo status %d", userResp.StatusCode)
+	}
+	var gUser struct {
+		Sub           string `json:"sub"`
+		Email         string `json:"email"`
+		EmailVerified bool   `json:"email_verified"`
+		Name          string `json:"name"`
+		Picture       string `json:"picture"`
+	}
+	if err := json.NewDecoder(io.LimitReader(userResp.Body, 128<<10)).Decode(&gUser); err != nil {
+		return tickets.GoogleProfile{}, err
+	}
+	if strings.TrimSpace(gUser.Sub) == "" || strings.TrimSpace(gUser.Email) == "" || !gUser.EmailVerified {
+		return tickets.GoogleProfile{}, errors.New("google userinfo missing sub or verified email")
+	}
+
+	return tickets.GoogleProfile{
+		Sub:           strings.TrimSpace(gUser.Sub),
+		Email:         strings.ToLower(strings.TrimSpace(gUser.Email)),
+		EmailVerified: gUser.EmailVerified,
+		Name:          gUser.Name,
+		AvatarURL:     gUser.Picture,
 	}, nil
 }

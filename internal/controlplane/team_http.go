@@ -37,6 +37,39 @@ func (s *Server) listTeamMembers(w http.ResponseWriter, r *http.Request, _ strin
 	writeJSON(w, http.StatusOK, map[string]any{"members": members})
 }
 
+func (s *Server) createTeamMember(w http.ResponseWriter, r *http.Request, tokenName string) {
+	var req struct {
+		Email string `json:"email"`
+		Role  string `json:"role"`
+	}
+	if !decodeJSON(w, r, maxRequestBytes, &req) {
+		return
+	}
+	role := strings.TrimSpace(req.Role)
+	if role == "" {
+		role = tickets.UserRoleMember
+	}
+	actorID, actorName := s.actorInfo(r, tokenName)
+	createdBy := actorID
+	if createdBy == "" {
+		createdBy = actorName
+	}
+
+	user, err := s.store.AddUserByEmail(r.Context(), req.Email, role, createdBy)
+	if errors.Is(err, tickets.ErrInviteConflict) {
+		writeError(w, http.StatusConflict, errors.New("a member with this email already exists"))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.audit(r, "member.added", actorID, actorName, user.ID, "succeeded", slog.String("role", user.Role), slog.String("email", user.Email))
+
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, user)
+}
+
 func (s *Server) updateTeamMember(w http.ResponseWriter, r *http.Request, tokenName string) {
 	id := r.PathValue("id")
 	var req struct {
