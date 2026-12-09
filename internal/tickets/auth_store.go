@@ -44,6 +44,7 @@ const (
 	sessionPruneRetention = 30 * 24 * time.Hour
 
 	AuthMethodGitHub = "github"
+	AuthMethodGoogle = "google"
 	AuthMethodToken  = "token"
 
 	UserRoleAdmin  = "admin"
@@ -84,12 +85,13 @@ func ValidUserRole(role string) bool {
 	return role == UserRoleAdmin || role == UserRoleMember || role == UserRoleViewer
 }
 
-// User is a human team member authenticated via GitHub OAuth.
+// User is a human team member authenticated via GitHub or Google OAuth.
 type User struct {
 	ID          string     `json:"id"`
 	Role        string     `json:"role"`
 	GitHubID    string     `json:"-"`
 	GitHubLogin string     `json:"github_login"`
+	GoogleID    string     `json:"-"`
 	Email       string     `json:"email"`
 	Name        string     `json:"name"`
 	AvatarURL   string     `json:"avatar_url"`
@@ -135,7 +137,16 @@ type GitHubProfile struct {
 	VerifiedEmails []string
 }
 
-// GitHubLoginResult describes the outcome of resolving a GitHub OAuth login.
+// GoogleProfile holds the verified identity returned by Google's OAuth userinfo API.
+type GoogleProfile struct {
+	Sub           string
+	Email         string
+	EmailVerified bool
+	Name          string
+	AvatarURL     string
+}
+
+// GitHubLoginResult describes the outcome of resolving a GitHub or Google OAuth login.
 type GitHubLoginResult struct {
 	User     User
 	Outcome  string // "existing", "bootstrapped", "invited", "denied_disabled", "denied_not_invited"
@@ -246,11 +257,20 @@ func (s *Store) CreateTokenSession(ctx context.Context, tokenID, userAgent, ipAd
 	}, nil
 }
 
-// CreateUserSession creates a browser session backed by a human user account.
-// It returns the opaque cookie secret (mses_<64 hex>) once.
+// CreateUserSession creates a browser session backed by a human user account
+// signed in with GitHub OAuth. It returns the opaque cookie secret (mses_<64 hex>) once.
 func (s *Store) CreateUserSession(ctx context.Context, userID, userAgent, ipAddress string) (string, Session, error) {
+	return s.CreateUserSessionWithMethod(ctx, userID, AuthMethodGitHub, userAgent, ipAddress)
+}
+
+// CreateUserSessionWithMethod creates a browser session backed by a human user
+// account for the given OAuth method ("github" or "google").
+func (s *Store) CreateUserSessionWithMethod(ctx context.Context, userID, authMethod, userAgent, ipAddress string) (string, Session, error) {
 	if strings.TrimSpace(userID) == "" {
 		return "", Session{}, errors.New("user ID is required")
+	}
+	if authMethod != AuthMethodGitHub && authMethod != AuthMethodGoogle {
+		return "", Session{}, fmt.Errorf("invalid user auth_method %q", authMethod)
 	}
 	idHex, err := randomHex(16)
 	if err != nil {
@@ -270,14 +290,14 @@ func (s *Store) CreateUserSession(ctx context.Context, userID, userAgent, ipAddr
 	_, err = s.q().ExecContext(ctx,
 		`INSERT INTO sessions(id,token_hash,auth_method,user_id,token_id,user_agent,ip_address,created_at,last_seen_at,idle_expires_at,expires_at)
 		 VALUES(?,?,?,?,NULL,?,?,?,?,?,?)`,
-		id, hashToken(secret), AuthMethodGitHub, userID, ua, ip, stamp(now), stamp(now), stamp(idleExp), stamp(absExp),
+		id, hashToken(secret), authMethod, userID, ua, ip, stamp(now), stamp(now), stamp(idleExp), stamp(absExp),
 	)
 	if err != nil {
 		return "", Session{}, err
 	}
 	return secret, Session{
 		ID:            id,
-		AuthMethod:    AuthMethodGitHub,
+		AuthMethod:    authMethod,
 		UserID:        userID,
 		UserAgent:     ua,
 		IPAddress:     ip,
@@ -354,7 +374,7 @@ func (s *Store) AuthenticateSession(ctx context.Context, secret string) (Session
 		auth.TokenRole = tRole.String
 		auth.TokenScope = tScope.String
 		auth.Role = ScopeToUserRole(tScope.String)
-	case AuthMethodGitHub:
+	case AuthMethodGitHub, AuthMethodGoogle:
 		if !userID.Valid || !uRole.Valid || uDisabled.Valid {
 			return SessionAuth{}, ErrNotFound
 		}
@@ -367,6 +387,9 @@ func (s *Store) AuthenticateSession(ctx context.Context, secret string) (Session
 		auth.Name = uLogin.String
 		if auth.Name == "" {
 			auth.Name = uName.String
+		}
+		if auth.Name == "" {
+			auth.Name = uEmail.String
 		}
 	default:
 		return SessionAuth{}, fmt.Errorf("unknown session auth_method %q", auth.AuthMethod)
@@ -974,12 +997,282 @@ func inviteMatchesProfile(inv Invite, loginLower string, verifiedEmails []string
 	return false
 }
 
+// AddUserByEmail pre-registers a user in the users list by email so they can
+// sign in with Google OAuth (or link with an email-matched login) immediately.
+func (s *Store) AddUserByEmail(ctx context.Context, email, role, createdBy string) (User, error) {
+	if !ValidUserRole(role) {
+		return User{}, fmt.Errorf("invalid role %q; must be admin, member, or viewer", role)
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" || !strings.Contains(email, "@") || strings.ContainsAny(email, " \t\r\n") {
+		return User{}, errors.New("invalid email address")
+	}
+	idHex, err := randomHex(16)
+	if err != nil {
+		return User{}, err
+	}
+	now := s.now().UTC()
+	nowStamp := stamp(now)
+	u := User{
+		ID:        "usr_" + idHex,
+		Role:      role,
+		Email:     email,
+		InvitedBy: strings.TrimSpace(createdBy),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	err = s.inTx(ctx, func(tx querier) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE auth_state SET id = id WHERE id = 1`); err != nil {
+			return err
+		}
+		var existing int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE LOWER(email) = ?`, email).Scan(&existing); err != nil {
+			return err
+		}
+		if existing > 0 {
+			return ErrInviteConflict
+		}
+		// Revoke any pending email invite for this address since the user is now listed directly.
+		if _, err := tx.ExecContext(ctx, `UPDATE invites SET revoked_at=? WHERE LOWER(email)=? AND accepted_at IS NULL AND revoked_at IS NULL`, nowStamp, email); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO users(id, role, github_id, github_login, google_id, email, name, avatar_url, invited_by, created_at, updated_at)
+			VALUES(?, ?, NULL, '', NULL, ?, '', '', ?, ?, ?)`,
+			u.ID, u.Role, u.Email, u.InvitedBy, nowStamp, nowStamp,
+		)
+		return err
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return u, nil
+}
+
+// ResolveGoogleLogin resolves a verified Google OAuth profile inside a single
+// transaction locked on auth_state:
+//  1. Existing user by immutable google_id -> disabled check or profile refresh.
+//  2. Existing user by case-insensitive email -> disabled check, link google_id, and refresh profile.
+//  3. One-time bootstrap_admin ("email:<address>") if auth_state.bootstrapped_at IS NULL.
+//  4. Matching pending unexpired email invite (specific inviteID if set, else auto-match).
+//  5. Otherwise denied (ErrNotInvited).
+func (s *Store) ResolveGoogleLogin(ctx context.Context, profile GoogleProfile, bootstrapAdmin, inviteID string) (GitHubLoginResult, error) {
+	sub := strings.TrimSpace(profile.Sub)
+	email := strings.ToLower(strings.TrimSpace(profile.Email))
+	if sub == "" || email == "" || !profile.EmailVerified {
+		return GitHubLoginResult{}, errors.New("google profile requires sub and verified email")
+	}
+	displayName := truncateField(profile.Name, 256)
+	avatarURL := sanitizeAvatarURL(profile.AvatarURL)
+
+	now := s.now().UTC()
+	nowStamp := stamp(now)
+	var result GitHubLoginResult
+	var retErr error
+
+	err := s.inTx(ctx, func(tx querier) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE auth_state SET id = id WHERE id = 1`); err != nil {
+			return err
+		}
+
+		// 1. Existing user lookup by immutable Google sub.
+		var (
+			u          User
+			ghID       sql.NullString
+			googleID   sql.NullString
+			disabled   sql.NullString
+			createdStr string
+			updatedStr string
+		)
+		err := tx.QueryRowContext(ctx, `
+			SELECT id, role, github_id, github_login, google_id, email, name, avatar_url, invited_by, disabled_at, created_at, updated_at
+			FROM users WHERE google_id = ?`,
+			sub,
+		).Scan(&u.ID, &u.Role, &ghID, &u.GitHubLogin, &googleID, &u.Email, &u.Name, &u.AvatarURL, &u.InvitedBy, &disabled, &createdStr, &updatedStr)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			// 2. Existing user lookup by email (e.g., pre-added in the users list).
+			err = tx.QueryRowContext(ctx, `
+				SELECT id, role, github_id, github_login, google_id, email, name, avatar_url, invited_by, disabled_at, created_at, updated_at
+				FROM users WHERE LOWER(email) = ?
+				ORDER BY created_at ASC, id ASC
+				LIMIT 1`,
+				email,
+			).Scan(&u.ID, &u.Role, &ghID, &u.GitHubLogin, &googleID, &u.Email, &u.Name, &u.AvatarURL, &u.InvitedBy, &disabled, &createdStr, &updatedStr)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		if err == nil {
+			u.GitHubID = ghID.String
+			u.GoogleID = googleID.String
+			u.DisabledAt = parseTime(disabled)
+			u.CreatedAt = *parseTime(sql.NullString{String: createdStr, Valid: true})
+			u.UpdatedAt = *parseTime(sql.NullString{String: updatedStr, Valid: true})
+			if u.DisabledAt != nil {
+				result = GitHubLoginResult{User: u, Outcome: "denied_disabled"}
+				retErr = ErrUserDisabled
+				return nil
+			}
+			// Do not steal another user's linked Google account.
+			if u.GoogleID != "" && u.GoogleID != sub {
+				result = GitHubLoginResult{Outcome: "denied_not_invited"}
+				retErr = ErrNotInvited
+				return nil
+			}
+			nameToStore := displayName
+			if nameToStore == "" {
+				nameToStore = u.Name
+			}
+			avatarToStore := avatarURL
+			if avatarToStore == "" {
+				avatarToStore = u.AvatarURL
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE users SET google_id=?, email=?, name=?, avatar_url=?, updated_at=?
+				WHERE id=?`,
+				sub, email, nameToStore, avatarToStore, nowStamp, u.ID,
+			); err != nil {
+				return err
+			}
+			u.GoogleID = sub
+			u.Email = email
+			u.Name = nameToStore
+			u.AvatarURL = avatarToStore
+			u.UpdatedAt = now
+			result = GitHubLoginResult{User: u, Outcome: "existing"}
+			return nil
+		}
+
+		// 3. One-time bootstrap check via auth_state.bootstrapped_at.
+		var bootstrappedAt sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT bootstrapped_at FROM auth_state WHERE id = 1`).Scan(&bootstrappedAt); err != nil {
+			return err
+		}
+		if !bootstrappedAt.Valid && bootstrapAdmin != "" && strings.EqualFold(bootstrapAdmin, "email:"+email) {
+			idHex, err := randomHex(16)
+			if err != nil {
+				return err
+			}
+			u = User{
+				ID:        "usr_" + idHex,
+				Role:      UserRoleAdmin,
+				GoogleID:  sub,
+				Email:     email,
+				Name:      displayName,
+				AvatarURL: avatarURL,
+				InvitedBy: "bootstrap",
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE auth_state SET bootstrapped_at=? WHERE id=1 AND bootstrapped_at IS NULL`, nowStamp); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO users(id, role, github_id, github_login, google_id, email, name, avatar_url, invited_by, created_at, updated_at)
+				VALUES(?, ?, NULL, '', ?, ?, ?, ?, ?, ?, ?)`,
+				u.ID, u.Role, u.GoogleID, u.Email, u.Name, u.AvatarURL, u.InvitedBy, nowStamp, nowStamp,
+			); err != nil {
+				return err
+			}
+			result = GitHubLoginResult{User: u, Outcome: "bootstrapped"}
+			return nil
+		}
+
+		// 4. Pending unexpired email invite matching.
+		var matched *Invite
+		if inviteID != "" {
+			var inv Invite
+			err := tx.QueryRowContext(ctx, `
+				SELECT id, role, github_login, email, created_by
+				FROM invites
+				WHERE id=? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+				inviteID, nowStamp,
+			).Scan(&inv.ID, &inv.Role, &inv.GitHubLogin, &inv.Email, &inv.CreatedBy)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil && inv.Email != "" && strings.EqualFold(inv.Email, email) {
+				matched = &inv
+			}
+		} else {
+			rows, err := tx.QueryContext(ctx, `
+				SELECT id, role, github_login, email, created_by
+				FROM invites
+				WHERE accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND email != ''
+				ORDER BY created_at DESC, id DESC`,
+				nowStamp,
+			)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var inv Invite
+				if err := rows.Scan(&inv.ID, &inv.Role, &inv.GitHubLogin, &inv.Email, &inv.CreatedBy); err != nil {
+					rows.Close()
+					return err
+				}
+				if strings.EqualFold(inv.Email, email) {
+					found := inv
+					matched = &found
+					break
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+		}
+
+		if matched == nil {
+			result = GitHubLoginResult{Outcome: "denied_not_invited"}
+			retErr = ErrNotInvited
+			return nil
+		}
+
+		idHex, err := randomHex(16)
+		if err != nil {
+			return err
+		}
+		u = User{
+			ID:        "usr_" + idHex,
+			Role:      matched.Role,
+			GoogleID:  sub,
+			Email:     email,
+			Name:      displayName,
+			AvatarURL: avatarURL,
+			InvitedBy: matched.CreatedBy,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO users(id, role, github_id, github_login, google_id, email, name, avatar_url, invited_by, created_at, updated_at)
+			VALUES(?, ?, NULL, '', ?, ?, ?, ?, ?, ?, ?)`,
+			u.ID, u.Role, u.GoogleID, u.Email, u.Name, u.AvatarURL, u.InvitedBy, nowStamp, nowStamp,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE invites SET accepted_by=?, accepted_at=? WHERE id=?`, u.ID, nowStamp, matched.ID); err != nil {
+			return err
+		}
+		result = GitHubLoginResult{User: u, Outcome: "invited", InviteID: matched.ID}
+		return nil
+	})
+	if err != nil {
+		return GitHubLoginResult{}, err
+	}
+	return result, retErr
+}
+
 // ListUsers returns all team members ordered active first, then oldest first,
 // along with each member's most recent session activity timestamp.
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.q().QueryContext(ctx, `
 		SELECT
-			u.id, u.role, u.github_id, u.github_login, u.email, u.name, u.avatar_url,
+			u.id, u.role, u.github_id, u.github_login, u.google_id, u.email, u.name, u.avatar_url,
 			u.invited_by, u.disabled_at, u.created_at, u.updated_at,
 			(SELECT MAX(s.last_seen_at) FROM sessions s WHERE s.user_id = u.id)
 		FROM users u
@@ -993,15 +1286,17 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 		var (
 			u          User
 			ghID       sql.NullString
+			googleID   sql.NullString
 			disabled   sql.NullString
 			createdStr string
 			updatedStr string
 			lastSeen   sql.NullString
 		)
-		if err := rows.Scan(&u.ID, &u.Role, &ghID, &u.GitHubLogin, &u.Email, &u.Name, &u.AvatarURL, &u.InvitedBy, &disabled, &createdStr, &updatedStr, &lastSeen); err != nil {
+		if err := rows.Scan(&u.ID, &u.Role, &ghID, &u.GitHubLogin, &googleID, &u.Email, &u.Name, &u.AvatarURL, &u.InvitedBy, &disabled, &createdStr, &updatedStr, &lastSeen); err != nil {
 			return nil, err
 		}
 		u.GitHubID = ghID.String
+		u.GoogleID = googleID.String
 		u.DisabledAt = parseTime(disabled)
 		u.LastSeenAt = parseTime(lastSeen)
 		u.CreatedAt = *parseTime(sql.NullString{String: createdStr, Valid: true})
@@ -1011,7 +1306,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	return users, rows.Err()
 }
 
-// FindUserByIDOrLogin looks up a user by exact ID or case-insensitive GitHub handle.
+// FindUserByIDOrLogin looks up a user by exact ID, case-insensitive GitHub handle, or case-insensitive email.
 func (s *Store) FindUserByIDOrLogin(ctx context.Context, idOrLogin string) (User, error) {
 	key := strings.TrimPrefix(strings.TrimSpace(idOrLogin), "@")
 	if key == "" {
@@ -1020,17 +1315,18 @@ func (s *Store) FindUserByIDOrLogin(ctx context.Context, idOrLogin string) (User
 	var (
 		u          User
 		ghID       sql.NullString
+		googleID   sql.NullString
 		disabled   sql.NullString
 		createdStr string
 		updatedStr string
 	)
 	err := s.q().QueryRowContext(ctx, `
-		SELECT id, role, github_id, github_login, email, name, avatar_url, invited_by, disabled_at, created_at, updated_at
+		SELECT id, role, github_id, github_login, google_id, email, name, avatar_url, invited_by, disabled_at, created_at, updated_at
 		FROM users
-		WHERE id = ? OR LOWER(github_login) = LOWER(?)
+		WHERE id = ? OR (github_login != '' AND LOWER(github_login) = LOWER(?)) OR (email != '' AND LOWER(email) = LOWER(?))
 		LIMIT 1`,
-		key, key,
-	).Scan(&u.ID, &u.Role, &ghID, &u.GitHubLogin, &u.Email, &u.Name, &u.AvatarURL, &u.InvitedBy, &disabled, &createdStr, &updatedStr)
+		key, key, key,
+	).Scan(&u.ID, &u.Role, &ghID, &u.GitHubLogin, &googleID, &u.Email, &u.Name, &u.AvatarURL, &u.InvitedBy, &disabled, &createdStr, &updatedStr)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -1038,6 +1334,7 @@ func (s *Store) FindUserByIDOrLogin(ctx context.Context, idOrLogin string) (User
 		return User{}, err
 	}
 	u.GitHubID = ghID.String
+	u.GoogleID = googleID.String
 	u.DisabledAt = parseTime(disabled)
 	u.CreatedAt = *parseTime(sql.NullString{String: createdStr, Valid: true})
 	u.UpdatedAt = *parseTime(sql.NullString{String: updatedStr, Valid: true})

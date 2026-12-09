@@ -383,6 +383,18 @@ var postgresMigrations = []postgresMigration{
 			`CREATE INDEX IF NOT EXISTS idx_ticket_prs_open ON ticket_prs(pr_state) WHERE pr_state IN ('', 'open')`,
 		},
 	},
+	{
+		version: 13,
+		statements: []string{
+			`ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id TEXT UNIQUE CHECK (google_id IS NULL OR google_id != '')`,
+			`ALTER TABLE sessions DROP CONSTRAINT IF EXISTS sessions_auth_method_check`,
+			`ALTER TABLE sessions ADD CONSTRAINT sessions_auth_method_check CHECK (auth_method IN ('github', 'google', 'token'))`,
+			`ALTER TABLE sessions DROP CONSTRAINT IF EXISTS sessions_check`,
+			`ALTER TABLE sessions ADD CONSTRAINT sessions_check CHECK ((auth_method IN ('github', 'google') AND user_id IS NOT NULL AND token_id IS NULL) OR (auth_method = 'token' AND token_id IS NOT NULL AND user_id IS NULL))`,
+			`ALTER TABLE oauth_transactions DROP CONSTRAINT IF EXISTS oauth_transactions_provider_check`,
+			`ALTER TABLE oauth_transactions ADD CONSTRAINT oauth_transactions_provider_check CHECK (provider IN ('github', 'google'))`,
+		},
+	},
 }
 
 func postgresMaxOpenConns() (int, error) {

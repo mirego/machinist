@@ -104,6 +104,8 @@ auth:
 		{"excessive hops", "server:\n  trusted_proxy_hops: 11\n", "trusted_proxy_hops"},
 		{"bad bootstrap format", "auth:\n  bootstrap_admin: owainlewis\n", "bootstrap_admin"},
 		{"empty bootstrap login", "auth:\n  bootstrap_admin: \"github:\"\n", "bootstrap_admin"},
+		{"empty bootstrap email", "auth:\n  bootstrap_admin: \"email:\"\n", "bootstrap_admin"},
+		{"invalid bootstrap email", "auth:\n  bootstrap_admin: \"email:not-an-email\"\n", "bootstrap_admin"},
 	} {
 		t.Run(bad.name, func(t *testing.T) {
 			t.Setenv(BootstrapAdminEnv, "")
@@ -112,5 +114,49 @@ auth:
 				t.Fatalf("LoadConfig = %v, want error containing %q", err, bad.want)
 			}
 		})
+	}
+}
+
+func TestGoogleAuthConfig(t *testing.T) {
+	t.Setenv(GoogleOAuthClientIDEnv, "")
+	t.Setenv(GoogleOAuthClientSecretEnv, "")
+	t.Setenv(BootstrapAdminEnv, "")
+
+	path := writeTempConfig(t, `
+server:
+  public_url: https://machinist.example.com
+auth:
+  bootstrap_admin: email:Alice@Example.com
+  google:
+    enabled: true
+`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if !cfg.Auth.Google.Enabled || !cfg.Auth.OAuthEnabled() {
+		t.Fatalf("expected google oauth enabled: %+v", cfg.Auth)
+	}
+	if cfg.Auth.TokenSigninEnabled() {
+		t.Fatal("TokenSigninEnabled should default to false when auth.google.enabled is true")
+	}
+	if cfg.Auth.BootstrapAdmin != "email:alice@example.com" {
+		t.Fatalf("BootstrapAdmin = %q, want email:alice@example.com", cfg.Auth.BootstrapAdmin)
+	}
+	if err := cfg.Auth.CheckCredentials(); err == nil || !strings.Contains(err.Error(), GoogleOAuthClientIDEnv) {
+		t.Fatalf("CheckCredentials without env = %v", err)
+	}
+
+	t.Setenv(GoogleOAuthClientIDEnv, "google-cid")
+	t.Setenv(GoogleOAuthClientSecretEnv, "google-csec")
+	cfg, err = LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Auth.CheckCredentials(); err != nil {
+		t.Fatalf("CheckCredentials with env = %v", err)
+	}
+	if cfg.Auth.Google.ClientID != "google-cid" || cfg.Auth.Google.ClientSecret != "google-csec" {
+		t.Fatalf("cfg.Auth.Google = %+v", cfg.Auth.Google)
 	}
 }

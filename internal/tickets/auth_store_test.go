@@ -457,3 +457,96 @@ func TestAuthMultibyteUTF8Truncation(t *testing.T) {
 		t.Fatalf("ListActiveSessionsForToken = %+v, err = %v", tokSessions, err)
 	}
 }
+
+func TestGoogleLoginAndPreAddedEmailUsers(t *testing.T) {
+	store, _ := openAuthTestStore(t)
+	ctx := t.Context()
+
+	// Unknown email is rejected.
+	if _, err := store.ResolveGoogleLogin(ctx, GoogleProfile{
+		Sub:           "g-unknown",
+		Email:         "stranger@example.com",
+		EmailVerified: true,
+		Name:          "Stranger",
+	}, "", ""); !errors.Is(err, ErrNotInvited) {
+		t.Fatalf("unknown google login = %v, want ErrNotInvited", err)
+	}
+
+	// Pre-adding a user by email allows Google login and links google_id.
+	added, err := store.AddUserByEmail(ctx, "Alice@Example.com", UserRoleAdmin, "cli")
+	if err != nil {
+		t.Fatalf("AddUserByEmail: %v", err)
+	}
+	if added.Email != "alice@example.com" || added.Role != UserRoleAdmin {
+		t.Fatalf("added = %+v", added)
+	}
+	// Duplicate email is rejected with ErrInviteConflict.
+	if _, err := store.AddUserByEmail(ctx, "alice@example.com", UserRoleMember, "cli"); !errors.Is(err, ErrInviteConflict) {
+		t.Fatalf("duplicate AddUserByEmail = %v, want ErrInviteConflict", err)
+	}
+
+	res, err := store.ResolveGoogleLogin(ctx, GoogleProfile{
+		Sub:           "g-101",
+		Email:         "alice@example.com",
+		EmailVerified: true,
+		Name:          "Alice",
+		AvatarURL:     "https://lh3.googleusercontent.com/alice",
+	}, "", "")
+	if err != nil {
+		t.Fatalf("ResolveGoogleLogin(pre-added): %v", err)
+	}
+	if res.Outcome != "existing" || res.User.ID != added.ID || res.User.GoogleID != "g-101" || res.User.Role != UserRoleAdmin {
+		t.Fatalf("resolved = %+v", res)
+	}
+
+	// Google user session authenticates with auth_method=google.
+	secret, sess, err := store.CreateUserSessionWithMethod(ctx, res.User.ID, AuthMethodGoogle, "Chrome", "198.51.100.1")
+	if err != nil {
+		t.Fatalf("CreateUserSessionWithMethod: %v", err)
+	}
+	if sess.AuthMethod != AuthMethodGoogle {
+		t.Fatalf("sess.AuthMethod = %q, want google", sess.AuthMethod)
+	}
+	authSess, err := store.AuthenticateSession(ctx, secret)
+	if err != nil {
+		t.Fatalf("AuthenticateSession: %v", err)
+	}
+	if authSess.AuthMethod != AuthMethodGoogle || authSess.UserID != added.ID || authSess.Email != "alice@example.com" {
+		t.Fatalf("authSess = %+v", authSess)
+	}
+
+	// FindUserByIDOrLogin also matches by email.
+	found, err := store.FindUserByIDOrLogin(ctx, "ALICE@example.com")
+	if err != nil || found.ID != added.ID {
+		t.Fatalf("FindUserByIDOrLogin(email) = %+v, err = %v", found, err)
+	}
+
+	// Disabled user is rejected on Google login.
+	bob, err := store.AddUserByEmail(ctx, "bob@example.com", UserRoleMember, "cli")
+	if err != nil {
+		t.Fatalf("AddUserByEmail(bob): %v", err)
+	}
+	dis := true
+	if _, err := store.UpdateUser(ctx, bob.ID, nil, &dis); err != nil {
+		t.Fatalf("UpdateUser(disable bob): %v", err)
+	}
+	if _, err := store.ResolveGoogleLogin(ctx, GoogleProfile{
+		Sub:           "g-202",
+		Email:         "bob@example.com",
+		EmailVerified: true,
+		Name:          "Bob",
+	}, "", ""); !errors.Is(err, ErrUserDisabled) {
+		t.Fatalf("disabled google login = %v, want ErrUserDisabled", err)
+	}
+
+	// One-time email bootstrap admin works when auth_state.bootstrapped_at is NULL.
+	bootRes, err := store.ResolveGoogleLogin(ctx, GoogleProfile{
+		Sub:           "g-303",
+		Email:         "boot@example.com",
+		EmailVerified: true,
+		Name:          "Boot Admin",
+	}, "email:boot@example.com", "")
+	if err != nil || bootRes.Outcome != "bootstrapped" || bootRes.User.Role != UserRoleAdmin {
+		t.Fatalf("bootstrap google login = %+v, err = %v", bootRes, err)
+	}
+}

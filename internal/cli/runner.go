@@ -46,7 +46,7 @@ func newStartCommand(options *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			warnNoOperatorToken := !machinistConfig.Auth.GitHub.Enabled && !hasActiveOperatorToken(command.Context(), store)
+			warnNoOperatorToken := !machinistConfig.Auth.OAuthEnabled() && !hasActiveOperatorToken(command.Context(), store)
 			warnNoGitHubAuth := machinistConfig.GitHub.App == nil &&
 				strings.TrimSpace(os.Getenv(config.GitHubTokenEnv)) == "" &&
 				strings.TrimSpace(os.Getenv("GITHUB_TOKEN")) == ""

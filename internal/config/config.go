@@ -396,10 +396,12 @@ func (g GitHubIssues) CheckCredentials(hasApp bool) error {
 	return fmt.Errorf("github_issues: configure github.app or set %s in the environment", GitHubTokenEnv)
 }
 
-// Environment variables for GitHub OAuth sign-in and one-time admin bootstrap.
+// Environment variables for GitHub and Google OAuth sign-in and one-time admin bootstrap.
 const (
 	GitHubOAuthClientIDEnv     = "GITHUB_OAUTH_CLIENT_ID"
 	GitHubOAuthClientSecretEnv = "GITHUB_OAUTH_CLIENT_SECRET"
+	GoogleOAuthClientIDEnv     = "GOOGLE_OAUTH_CLIENT_ID"
+	GoogleOAuthClientSecretEnv = "GOOGLE_OAUTH_CLIENT_SECRET"
 	BootstrapAdminEnv          = "MACHINIST_BOOTSTRAP_ADMIN"
 )
 
@@ -410,17 +412,30 @@ type AuthGitHub struct {
 	ClientSecret string `yaml:"-"`
 }
 
+// AuthGoogle configures Google OAuth for human browser sign-in.
+type AuthGoogle struct {
+	Enabled      bool   `yaml:"enabled"`
+	ClientID     string `yaml:"-"`
+	ClientSecret string `yaml:"-"`
+}
+
 // Auth configures human sign-in, public deployment guardrails, and initial admin bootstrap.
 type Auth struct {
 	// DisableTokenSignin disables quickstart token sign-in (POST /api/v1/session).
-	// Defaults to true when auth.github.enabled is true, and false otherwise.
+	// Defaults to true when an OAuth provider is enabled, and false otherwise.
 	DisableTokenSignin *bool `yaml:"disable_token_signin"`
 	// AllowTokenOnlyPublic explicitly permits token-only auth on a non-loopback public_url.
 	AllowTokenOnlyPublic bool `yaml:"allow_token_only_public"`
-	// BootstrapAdmin names the one-time initial admin in "github:<login>" format.
+	// BootstrapAdmin names the one-time initial admin in "github:<login>" or "email:<address>" format.
 	// MACHINIST_BOOTSTRAP_ADMIN overrides the YAML value when set.
 	BootstrapAdmin string     `yaml:"bootstrap_admin"`
 	GitHub         AuthGitHub `yaml:"github"`
+	Google         AuthGoogle `yaml:"google"`
+}
+
+// OAuthEnabled reports whether at least one OAuth provider is enabled.
+func (a Auth) OAuthEnabled() bool {
+	return a.GitHub.Enabled || a.Google.Enabled
 }
 
 // TokenSigninEnabled reports whether POST /api/v1/session accepts operator tokens.
@@ -428,17 +443,21 @@ func (a Auth) TokenSigninEnabled() bool {
 	if a.DisableTokenSignin != nil {
 		return !*a.DisableTokenSignin
 	}
-	return !a.GitHub.Enabled
+	return !a.OAuthEnabled()
 }
 
 // CheckCredentials verifies that required OAuth secrets are present in the
-// environment when GitHub OAuth is enabled. Only the control plane calls this.
+// environment when OAuth providers are enabled. Only the control plane calls this.
 func (a Auth) CheckCredentials() error {
-	if !a.GitHub.Enabled {
-		return nil
+	if a.GitHub.Enabled {
+		if a.GitHub.ClientID == "" || a.GitHub.ClientSecret == "" {
+			return fmt.Errorf("auth.github: set both %s and %s when auth.github.enabled is true", GitHubOAuthClientIDEnv, GitHubOAuthClientSecretEnv)
+		}
 	}
-	if a.GitHub.ClientID == "" || a.GitHub.ClientSecret == "" {
-		return fmt.Errorf("auth.github: set both %s and %s when auth.github.enabled is true", GitHubOAuthClientIDEnv, GitHubOAuthClientSecretEnv)
+	if a.Google.Enabled {
+		if a.Google.ClientID == "" || a.Google.ClientSecret == "" {
+			return fmt.Errorf("auth.google: set both %s and %s when auth.google.enabled is true", GoogleOAuthClientIDEnv, GoogleOAuthClientSecretEnv)
+		}
 	}
 	return nil
 }
@@ -654,6 +673,8 @@ func applyAuthDefaults(auth Auth, getenv func(string) string) (Auth, error) {
 	// when the control plane starts (so CLI commands work without secrets set).
 	auth.GitHub.ClientID = strings.TrimSpace(getenv(GitHubOAuthClientIDEnv))
 	auth.GitHub.ClientSecret = strings.TrimSpace(getenv(GitHubOAuthClientSecretEnv))
+	auth.Google.ClientID = strings.TrimSpace(getenv(GoogleOAuthClientIDEnv))
+	auth.Google.ClientSecret = strings.TrimSpace(getenv(GoogleOAuthClientSecretEnv))
 
 	if envBootstrap := strings.TrimSpace(getenv(BootstrapAdminEnv)); envBootstrap != "" {
 		auth.BootstrapAdmin = envBootstrap
@@ -662,12 +683,21 @@ func applyAuthDefaults(auth Auth, getenv func(string) string) (Auth, error) {
 	}
 	if auth.BootstrapAdmin != "" {
 		lower := strings.ToLower(auth.BootstrapAdmin)
-		login, ok := strings.CutPrefix(lower, "github:")
-		login = strings.TrimSpace(login)
-		if !ok || login == "" || strings.ContainsAny(login, " \t\r\n/") {
-			return Auth{}, errors.New(`auth.bootstrap_admin must be in "github:<login>" format`)
+		if login, ok := strings.CutPrefix(lower, "github:"); ok {
+			login = strings.TrimSpace(login)
+			if login == "" || strings.ContainsAny(login, " \t\r\n/") {
+				return Auth{}, errors.New(`auth.bootstrap_admin must be in "github:<login>" or "email:<address>" format`)
+			}
+			auth.BootstrapAdmin = "github:" + login
+		} else if email, ok := strings.CutPrefix(lower, "email:"); ok {
+			email = strings.TrimSpace(email)
+			if email == "" || !strings.Contains(email, "@") || strings.ContainsAny(email, " \t\r\n/") {
+				return Auth{}, errors.New(`auth.bootstrap_admin must be in "github:<login>" or "email:<address>" format`)
+			}
+			auth.BootstrapAdmin = "email:" + email
+		} else {
+			return Auth{}, errors.New(`auth.bootstrap_admin must be in "github:<login>" or "email:<address>" format`)
 		}
-		auth.BootstrapAdmin = "github:" + login
 	}
 	return auth, nil
 }

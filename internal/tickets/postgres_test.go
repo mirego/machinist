@@ -555,13 +555,36 @@ func TestPostgresMigrationV11AddsBaseBranchColumns(t *testing.T) {
 }
 
 func TestPostgresMigrationV12AddsTicketPRsTable(t *testing.T) {
-	last := postgresMigrations[len(postgresMigrations)-1]
-	if last.version != 12 {
-		t.Fatalf("latest postgres migration = v%d, want v12", last.version)
+	var v12 *postgresMigration
+	for i := range postgresMigrations {
+		if postgresMigrations[i].version == 12 {
+			v12 = &postgresMigrations[i]
+			break
+		}
 	}
-	joined := strings.Join(last.statements, "\n")
+	if v12 == nil {
+		t.Fatal("missing v12 postgres migration")
+	}
+	joined := strings.Join(v12.statements, "\n")
 	if !strings.Contains(joined, "CREATE TABLE IF NOT EXISTS ticket_prs") {
 		t.Fatalf("v12 migration missing ticket_prs table:\n%s", joined)
+	}
+}
+
+func TestPostgresMigrationV13AddsGoogleAuth(t *testing.T) {
+	last := postgresMigrations[len(postgresMigrations)-1]
+	if last.version != 13 {
+		t.Fatalf("latest postgres migration = v%d, want v13", last.version)
+	}
+	joined := strings.Join(last.statements, "\n")
+	for _, want := range []string{
+		"ADD COLUMN IF NOT EXISTS google_id",
+		"sessions_auth_method_check",
+		"oauth_transactions_provider_check",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("v13 migration missing %q:\n%s", want, joined)
+		}
 	}
 }
 

@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL CHECK (role IN ('admin', 'member', 'viewer')),
   github_id TEXT UNIQUE CHECK (github_id IS NULL OR github_id != ''),
   github_login TEXT NOT NULL DEFAULT '',
+  google_id TEXT UNIQUE CHECK (google_id IS NULL OR google_id != ''),
   email TEXT NOT NULL DEFAULT '',
   name TEXT NOT NULL DEFAULT '',
   avatar_url TEXT NOT NULL DEFAULT '',
@@ -167,7 +168,7 @@ CREATE INDEX IF NOT EXISTS idx_invites_email ON invites(email) WHERE accepted_at
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   token_hash TEXT NOT NULL UNIQUE,
-  auth_method TEXT NOT NULL CHECK (auth_method IN ('github', 'token')),
+  auth_method TEXT NOT NULL CHECK (auth_method IN ('github', 'google', 'token')),
   user_id TEXT REFERENCES users(id),
   token_id TEXT REFERENCES tokens(id),
   user_agent TEXT NOT NULL DEFAULT '',
@@ -178,14 +179,14 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at TEXT NOT NULL,
   revoked_at TEXT,
   CHECK (
-    (auth_method = 'github' AND user_id IS NOT NULL AND token_id IS NULL) OR
+    (auth_method IN ('github', 'google') AND user_id IS NOT NULL AND token_id IS NULL) OR
     (auth_method = 'token' AND token_id IS NOT NULL AND user_id IS NULL)
   ));
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, revoked_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_id, revoked_at);
 CREATE TABLE IF NOT EXISTS oauth_transactions (
   id_hash TEXT PRIMARY KEY,
-  provider TEXT NOT NULL CHECK (provider IN ('github')),
+  provider TEXT NOT NULL CHECK (provider IN ('github', 'google')),
   state TEXT NOT NULL,
   pkce_verifier TEXT NOT NULL,
   return_to TEXT NOT NULL DEFAULT '/',
@@ -666,6 +667,10 @@ func openSQLite(path string) (*Store, error) {
 		return nil, err
 	}
 	if err = addColumns(db, "automations", "base_branch TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = migrateSQLiteGoogleAuth(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -3021,6 +3026,92 @@ func addColumns(db *sql.DB, table string, columns ...string) error {
 		}
 		if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// migrateSQLiteGoogleAuth upgrades pre-existing SQLite databases so users can
+// store a google_id and sessions/oauth_transactions accept Google OAuth.
+func migrateSQLiteGoogleAuth(db *sql.DB) error {
+	if err := addColumns(db, "users", "google_id TEXT CHECK (google_id IS NULL OR google_id != '')"); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id) WHERE google_id IS NOT NULL`); err != nil {
+		return err
+	}
+
+	var sessionsSQL string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'`).Scan(&sessionsSQL); err == nil {
+		if !strings.Contains(sessionsSQL, "'google'") {
+			stmts := []string{
+				`PRAGMA foreign_keys = OFF`,
+				`BEGIN`,
+				`CREATE TABLE sessions_new (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  auth_method TEXT NOT NULL CHECK (auth_method IN ('github', 'google', 'token')),
+  user_id TEXT REFERENCES users(id),
+  token_id TEXT REFERENCES tokens(id),
+  user_agent TEXT NOT NULL DEFAULT '',
+  ip_address TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  idle_expires_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT,
+  CHECK (
+    (auth_method IN ('github', 'google') AND user_id IS NOT NULL AND token_id IS NULL) OR
+    (auth_method = 'token' AND token_id IS NOT NULL AND user_id IS NULL)
+  ))`,
+				`INSERT INTO sessions_new(id,token_hash,auth_method,user_id,token_id,user_agent,ip_address,created_at,last_seen_at,idle_expires_at,expires_at,revoked_at)
+  SELECT id,token_hash,auth_method,user_id,token_id,user_agent,ip_address,created_at,last_seen_at,idle_expires_at,expires_at,revoked_at FROM sessions`,
+				`DROP TABLE sessions`,
+				`ALTER TABLE sessions_new RENAME TO sessions`,
+				`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, revoked_at)`,
+				`CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_id, revoked_at)`,
+				`COMMIT`,
+				`PRAGMA foreign_keys = ON`,
+			}
+			for _, stmt := range stmts {
+				if _, err := db.Exec(stmt); err != nil {
+					_, _ = db.Exec(`ROLLBACK`)
+					_, _ = db.Exec(`PRAGMA foreign_keys = ON`)
+					return err
+				}
+			}
+		}
+	}
+
+	var oauthSQL string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='oauth_transactions'`).Scan(&oauthSQL); err == nil {
+		if !strings.Contains(oauthSQL, "'google'") {
+			stmts := []string{
+				`PRAGMA foreign_keys = OFF`,
+				`BEGIN`,
+				`CREATE TABLE oauth_transactions_new (
+  id_hash TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK (provider IN ('github', 'google')),
+  state TEXT NOT NULL,
+  pkce_verifier TEXT NOT NULL,
+  return_to TEXT NOT NULL DEFAULT '/',
+  invite_id TEXT REFERENCES invites(id),
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL)`,
+				`INSERT INTO oauth_transactions_new(id_hash,provider,state,pkce_verifier,return_to,invite_id,expires_at,created_at)
+  SELECT id_hash,provider,state,pkce_verifier,return_to,invite_id,expires_at,created_at FROM oauth_transactions`,
+				`DROP TABLE oauth_transactions`,
+				`ALTER TABLE oauth_transactions_new RENAME TO oauth_transactions`,
+				`COMMIT`,
+				`PRAGMA foreign_keys = ON`,
+			}
+			for _, stmt := range stmts {
+				if _, err := db.Exec(stmt); err != nil {
+					_, _ = db.Exec(`ROLLBACK`)
+					_, _ = db.Exec(`PRAGMA foreign_keys = ON`)
+					return err
+				}
+			}
 		}
 	}
 	return nil
