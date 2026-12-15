@@ -48,6 +48,7 @@ type Runner struct {
 	Kubernetes    *Kubernetes    `yaml:"kubernetes"`
 	Docker        *Docker        `yaml:"docker"`
 	DockerSandbox *DockerSandbox `yaml:"docker_sandbox"`
+	Tart          *Tart          `yaml:"tart"`
 	// Env names the variables passed from the runner's own environment to
 	// every step, such as ANTHROPIC_API_KEY or LINEAR_API_KEY.
 	Env []string `yaml:"env"`
@@ -94,6 +95,9 @@ func (r Runner) Kind() string {
 	if r.DockerSandbox != nil {
 		return "docker-sandbox"
 	}
+	if r.Tart != nil {
+		return "tart"
+	}
 	if r.Docker != nil {
 		if r.Docker.Runtime != "" {
 			return fmt.Sprintf("docker (%s)", r.Docker.Runtime)
@@ -115,6 +119,8 @@ func (r Runner) EffectiveEnv() []string {
 		extra = r.Docker.Env
 	} else if r.DockerSandbox != nil {
 		extra = r.DockerSandbox.Env
+	} else if r.Tart != nil {
+		extra = r.Tart.Env
 	}
 	if len(extra) == 0 {
 		return append([]string(nil), r.Env...)
@@ -173,6 +179,9 @@ func applyRunnerDefaults(runner Runner) (Runner, error) {
 	if runner.DockerSandbox != nil && (runner.Docker != nil || runner.Kubernetes != nil) {
 		return Runner{}, errors.New("cannot configure docker_sandbox with docker or kubernetes")
 	}
+	if runner.Tart != nil && (runner.Docker != nil || runner.DockerSandbox != nil || runner.Kubernetes != nil) {
+		return Runner{}, errors.New("cannot configure tart with docker, docker_sandbox, or kubernetes")
+	}
 	if runner.Login && runner.Kubernetes != nil {
 		return Runner{}, errors.New("login: Kubernetes runners do not support login")
 	}
@@ -181,6 +190,9 @@ func applyRunnerDefaults(runner Runner) (Runner, error) {
 	}
 	if runner.Login && runner.DockerSandbox != nil {
 		return Runner{}, errors.New("login: Docker Sandbox runners do not support login")
+	}
+	if runner.Login && runner.Tart != nil {
+		return Runner{}, errors.New("login: Tart runners do not support login")
 	}
 	if runner.Docker != nil {
 		runner.Docker.applyDefaults()
@@ -197,6 +209,18 @@ func applyRunnerDefaults(runner Runner) (Runner, error) {
 			}
 		}
 		if err := runner.DockerSandbox.Validate(); err != nil {
+			return Runner{}, err
+		}
+	}
+	if runner.Tart != nil {
+		runner.Tart.applyDefaults()
+		if runner.Tart.MachinistBinary != "" {
+			runner.Tart.MachinistBinary, err = resolveConfigPath(runner.Tart.MachinistBinary, runner.configDir)
+			if err != nil {
+				return Runner{}, fmt.Errorf("resolve tart.machinist_binary: %w", err)
+			}
+		}
+		if err := runner.Tart.Validate(); err != nil {
 			return Runner{}, err
 		}
 	}
