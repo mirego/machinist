@@ -37,6 +37,7 @@ test("Runners shows where each runner runs, its slots and what it is doing", asy
   assert.equal(runnerKindLabel("kubernetes"), "Kubernetes");
   assert.equal(runnerKindLabel("docker"), "Docker");
   assert.equal(runnerKindLabel("docker (runsc)"), "Docker (runsc)");
+  assert.equal(runnerKindLabel("tart"), "Tart");
   const runners = [
     { name: "cluster", kind: "kubernetes", slots: 4, last_contact: ago(5), jobs: [
       { run_id: "r1", ticket_id: "t_1", title: "Add dark mode", kind: "agent", started_at: ago(120) },

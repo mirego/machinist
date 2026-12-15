@@ -56,12 +56,15 @@ flowchart LR
     Engine --> Queue[Run queue]
     Local[Local runner] -->|poll, heartbeat, events, complete| Queue
     Docker[Docker / gVisor runner] -->|poll, heartbeat, events, complete| Queue
+    Tart[Tart macOS VM runner] -->|poll, heartbeat, events, complete| Queue
     Kube[Kubernetes runner] -->|poll, heartbeat, events, complete| Queue
     Local --> Steps[Pipeline steps in an empty workspace]
     Docker --> Container[Hardened container / runsc per run]
+    Tart --> VM[Ephemeral macOS VM per run]
     Kube --> Job[gVisor Job per run]
     Steps --> GitHub[GitHub: branch, PR, comments]
     Container --> GitHub
+    VM --> GitHub
     Job --> GitHub
 ```
 
@@ -185,15 +188,15 @@ GitHub App token before each step. Operator tokens cannot call runner routes. Ea
 10-minute lease stored in the database and renewed by heartbeats, so runs outlive control-plane
 restarts and a lost runner's job moves to another runner when the lease expires.
 
-Each poll reports the runner kind (`local`, `docker`, `docker (runsc)`, or `kubernetes`), its
+Each poll reports the runner kind (`local`, `docker`, `docker (runsc)`, `docker-sandbox`, `tart`, or `kubernetes`), its
 slot count, and its harnesses. Runs are queued for the `steps` harness. A local runner checks
-`PATH` at startup for `agy`, `claude`, `codex`, and `pi`. A Docker runner probes its image (or
-uses `docker.harnesses`). The control plane assigns a run only to a runner that has every
+`PATH` at startup for `agy`, `claude`, `codex`, and `pi`. Docker, Docker Sandbox, and Tart runners probe their image (or
+use `docker.harnesses` / `docker_sandbox.harnesses` / `tart.harnesses`). The control plane assigns a run only to a runner that has every
 harness the pipeline's agents need (`Factory.Needs`, `engine.HasAll`). Agents with a custom
 `command` and runs whose pipeline is gone are not matched. A Kubernetes runner leaves harness
 choice to its image and takes any run. Settings flags pipelines that no online runner can run.
 
-Step output streams to the control plane about once a second across local, Docker, and
+Step output streams to the control plane about once a second across local, Docker, Tart, and
 Kubernetes runners. Inside a step, `machinist agent` turns the harness stream into readable
 lines and writes tokens and cost to `usage.json`. The control plane tracks each running run's
 current step, start time, and latest action line so the Jobs board can show live progress.
