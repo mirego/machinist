@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { BENCH_STATIONS, LAYERS, PROJECTIONS, STOCK_NAMES, computeLayerPositions, nextStock, progressForStage, projectionSpec, stageForProgress } from './assembly.js';
+import { THEMES, projectPoint, themePalette } from './engine3d.js';
 import { layout, pageName, pages } from './layout.js';
 import { fallbackCopy, selectCommand, toggleSound } from './site.js';
 
@@ -150,14 +152,14 @@ test('the site and README show only the harnesses Machinist supports, with their
   }
 });
 
-test('public identity matches the web app: Inter, indigo and the stacked-runs mark, dark only', async () => {
+test('public identity matches the web app: Inter, Heroku purple and the stacked-runs mark, dark only', async () => {
   const source = await read('./index.html');
   const styles = await read('./styles.css');
   const app = await read('../../internal/controlplane/web/src/styles.css');
   const mark = await read('./favicon.svg');
   const socialCard = await read('./social-card.svg');
 
-  for (const token of ['--background: #131418', '--surface: #181a1f', '--border: #292b33', '--primary: #5e6ad2']) {
+  for (const token of ['--background: #131418', '--surface: #181a1f', '--border: #292b33', '--primary: #6e49c9']) {
     assert.ok(app.includes(token), `web app still uses ${token}`);
     assert.ok(styles.includes(token), `site uses ${token}`);
   }
@@ -166,9 +168,9 @@ test('public identity matches the web app: Inter, indigo and the stacked-runs ma
   assert.match(source, /<meta name="color-scheme" content="dark">/);
   assert.doesNotMatch(source, /technical-drawings|fonts\.googleapis\.com|machinist-bot/);
   assert.doesNotMatch(styles, /Manrope|Newsreader|#1d6683/);
-  assert.match(mark, /#4c6ef5/);
+  assert.match(mark, /#6e49c9/);
   assert.match(socialCard, /width="1200" height="630"/);
-  assert.match(socialCard, /#4c6ef5/);
+  assert.match(socialCard, /#6e49c9/);
 });
 
 test('the site, README, web app and social card all use the same stacked-runs mark', async () => {
@@ -187,6 +189,8 @@ test('the explainer video and its poster ship with the site', async () => {
   const source = await read('./index.html');
   assert.match(source, /src="\/machinist\.mp4"/);
   assert.match(source, /poster="\/poster\.jpg"/);
+  assert.match(source, /<video\b[^>]*\bcontrols\b/);
+  assert.doesNotMatch(source, /<video\b[^>]*\bautoplay\b/);
   await access(new URL('./public/machinist.mp4', import.meta.url));
   await access(new URL('./public/poster.jpg', import.meta.url));
 });
@@ -209,7 +213,7 @@ test('repository quick start links to guides that exist', async () => {
 
 test('every page shares the header and footer, marks itself in the nav and links only to pages that exist', async () => {
   const { access } = await import('node:fs/promises');
-  const paths = new Set(Object.values(pages).map((page) => page.path));
+  const paths = new Map(Object.values(pages).map((page) => [page.path, page.file]));
   const titles = new Set();
   for (const [name, page] of Object.entries(pages)) {
     const source = await read(`./${page.file}`);
@@ -235,10 +239,80 @@ test('every page shares the header and footer, marks itself in the nav and links
         continue;
       }
       assert.ok(href.startsWith('/'), `${page.file} links ${href} from the site root, so it works on every page`);
-      if (paths.has(href)) continue;
+      const [path, fragment] = href.split('#');
+      if (paths.has(path)) {
+        if (fragment) {
+          const target = await rendered(paths.get(path));
+          assert.ok(target.includes(`id="${fragment}"`), `${page.file} links to existing section ${href}`);
+        }
+        continue;
+      }
       const asset = href.slice(1);
       await access(new URL(`./public/${asset}`, import.meta.url)).catch(() => access(new URL(`./${asset}`, import.meta.url)));
     }
     assert.doesNotMatch(html, /—/);
+  }
+});
+
+test('exploded assembly math maps scroll progress monotonically across all 5 layers and overview', () => {
+  assert.equal(LAYERS.length, 6);
+  assert.equal(BENCH_STATIONS.length, 5);
+  assert.equal(stageForProgress(0), 1);
+  assert.equal(stageForProgress(0.31), 2);
+  assert.equal(stageForProgress(0.48), 3);
+  assert.equal(stageForProgress(0.65), 4);
+  assert.equal(stageForProgress(0.81), 5);
+  assert.equal(stageForProgress(1), 6);
+
+  for (let stage = 1; stage <= 6; stage += 1) {
+    assert.equal(stageForProgress(progressForStage(stage)), stage, `stage ${stage} round-trips cleanly`);
+  }
+
+  const locked = computeLayerPositions(0, 1);
+  const exploded = computeLayerPositions(1, 6);
+  assert.equal(locked.length, 5);
+  assert.equal(exploded.length, 5);
+  assert.ok(exploded[0].z > locked[0].z, 'top layer lifts on scroll');
+  assert.ok(exploded[4].z < locked[4].z, 'bottom layer drops on scroll');
+  assert.ok(exploded[0].z > exploded[1].z && exploded[1].z > exploded[2].z && exploded[2].z > exploded[3].z && exploded[3].z > exploded[4].z, 'layers stay strictly ordered in Z');
+  assert.deepEqual(Object.keys(PROJECTIONS).sort(), ['axon', 'plan', 'section']);
+  assert.equal(projectionSpec('section').rx, 83);
+  assert.equal(projectionSpec('unknown').rx, PROJECTIONS.axon.rx);
+
+  const cam = { cx: 300, cy: 250, yaw: -0.66, pitch: 0.56, fov: 900, dist: 760 };
+  const top = projectPoint(0, 120, 0, cam);
+  const bot = projectPoint(0, -120, 0, cam);
+  assert.ok(top.sy < bot.sy, 'higher 3D Y projects above lower 3D Y on screen');
+
+  assert.deepEqual(STOCK_NAMES, ['obsidian', 'vellum', 'cyanotype']);
+  assert.equal(nextStock('obsidian'), 'vellum');
+  assert.equal(nextStock('vellum'), 'cyanotype');
+  assert.equal(nextStock('cyanotype'), 'obsidian');
+  for (const stock of STOCK_NAMES) {
+    assert.ok(THEMES[stock]?.signal, `${stock} theme defines signal accent`);
+    assert.equal(themePalette(stock), THEMES[stock]);
+  }
+  assert.equal(themePalette('unknown'), THEMES.obsidian);
+});
+
+test('the homepage attributes the testimonial only to a Machinist user', async () => {
+  const home = await rendered('index.html');
+  const quotes = [...home.matchAll(/<figure class="testimonial"[^>]*>([\s\S]*?)<\/figure>/g)];
+  assert.equal(quotes.length, 1);
+  assert.match(quotes[0][1], /<blockquote>[^<]+<\/blockquote>\s*<figcaption>Machinist user<\/figcaption>/);
+});
+
+test('How it works uses the shipped pipeline and runner settings', async () => {
+  const html = await rendered('how-it-works/index.html');
+  for (const [name, path] of Object.entries({
+    verify: 'pipelines/verify-before-publish.yaml',
+    review: 'pipelines/cross-model-review.yaml',
+    runner: 'runner.yaml',
+  })) {
+    const source = await read(`../../examples/${path}`);
+    const yaml = source.replace(/^#.*\n/gm, '').replace(/\n{2,}/g, '\n').trim();
+    const snippet = html.match(new RegExp(`<code data-example="${name}">([^<]+)</code>`));
+    assert.ok(snippet, `missing example for ${path}`);
+    assert.equal(snippet[1].replace(/\n{2,}/g, '\n'), yaml, `example drifted from ${path}`);
   }
 });

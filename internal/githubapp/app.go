@@ -20,11 +20,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/owainlewis/machinist/internal/githubauth"
 )
 
 const (
@@ -35,8 +36,6 @@ const (
 	maxReplyBytes  = 1 << 20
 	requestTimeout = 30 * time.Second
 )
-
-var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`)
 
 // Permissions are what a run's token may do: push branches, open and update
 // pull requests, comment, and read check results. It cannot change workflows,
@@ -201,7 +200,7 @@ func (a *App) mint(ctx context.Context, repositories []string) (token, error) {
 	seen := make(map[string]struct{}, len(repositories))
 	uniqueRepos := make([]string, 0, len(repositories))
 	for _, repository := range repositories {
-		if !repositoryPattern.MatchString(repository) {
+		if !githubauth.ValidRepositoryName(repository) {
 			return token{}, fmt.Errorf("invalid repository %q", repository)
 		}
 		lower := strings.ToLower(repository)
@@ -271,7 +270,7 @@ func (a *App) installation(ctx context.Context, repository string) (int64, error
 // Installed reports, as an error, why the app cannot reach a repository. It is
 // nil when the app is installed there.
 func (a *App) Installed(ctx context.Context, repository string) error {
-	if !repositoryPattern.MatchString(repository) {
+	if !githubauth.ValidRepositoryName(repository) {
 		return fmt.Errorf("%q is not a repository name like owner/name", repository)
 	}
 	// Ask GitHub every time: the app may have been removed from the

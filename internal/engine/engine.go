@@ -121,7 +121,13 @@ type Options struct {
 	Identity IdentityFinder
 	// PRInterval is the time between checks of open pull requests.
 	PRInterval time.Duration
-	Log        io.Writer
+	// Commit, when set, reads a merged commit's parents and file patches from
+	// GitHub on the control plane for opted-in post-completion scorers.
+	Commit CommitReader
+	// ScorerTimeout bounds a single post-completion scorer evaluation. Zero
+	// uses DefaultScorerTimeout.
+	ScorerTimeout time.Duration
+	Log           io.Writer
 }
 
 // runConfig is an immutable snapshot of the reloadable engine settings a run
@@ -144,11 +150,21 @@ type pinnedConfig struct {
 type Engine struct {
 	Options
 	mu          sync.RWMutex
+	logMu       sync.Mutex
 	pinned      map[string]pinnedConfig
 	runConfigs  map[string]*runConfig
 	now         func() time.Time
 	sleep       func(context.Context, time.Duration) bool
 	deliverNext time.Time
+}
+
+func (e *Engine) logf(format string, args ...any) {
+	if e.Log == nil {
+		return
+	}
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	fmt.Fprintf(e.Log, format, args...)
 }
 
 func New(options Options) *Engine {
@@ -371,7 +387,7 @@ func (e *Engine) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if err := e.Tick(ctx); err != nil && ctx.Err() == nil {
-				fmt.Fprintf(e.Log, "machinist: engine: %v\n", err)
+				e.logf("machinist: engine: %v\n", err)
 			}
 		}
 	}
@@ -472,8 +488,11 @@ func (e *Engine) Assign(ctx context.Context, runnerName string, harnesses, label
 		return HasAll(harnesses, cfg.factory.Needs(preset.WithOverride(ticket.Harness, ticket.Model)))
 	}
 	claim, err := e.Store.ClaimRun(ctx, runnerName, harnesses, e.now().Add(LeaseDuration), accept)
-	if err != nil || claim == nil {
+	if err != nil {
 		return nil, err
+	}
+	if claim == nil {
+		return e.assignScorer(ctx, runnerName, harnesses, probed, current)
 	}
 	cfg := e.takeConfigForTicket(claim.Ticket.ID, claim.QueuedUpdatedAt)
 	preset, ok := cfg.factory.Preset(claim.Ticket.Agent)
@@ -545,6 +564,7 @@ func (e *Engine) Assign(ctx context.Context, runnerName string, harnesses, label
 			inputs = nil
 		}
 	}
+	e.freezeScorerSnapshot(ctx, claim.Run.ID, claim.Ticket.ID, claim.Run.CheckpointRunID, cfg.factory, preset)
 	e.pinRunConfig(claim.Run.ID, cfg)
 	return &runner.RunRequest{
 		RunID:          claim.Run.ID,
@@ -595,7 +615,12 @@ func (e *Engine) RunToken(ctx context.Context, runID string) (string, error) {
 
 // Heartbeat renews a run's lease and reports whether the runner should stop it.
 func (e *Engine) Heartbeat(ctx context.Context, runID string) (bool, error) {
-	return e.Store.RenewLease(ctx, runID, e.now().Add(LeaseDuration))
+	leaseUntil := e.now().Add(LeaseDuration)
+	cancel, err := e.Store.RenewLease(ctx, runID, leaseUntil)
+	if errors.Is(err, tickets.ErrNotFound) {
+		return e.Store.RenewScorerLease(ctx, runID, leaseUntil)
+	}
+	return cancel, err
 }
 
 // Complete records the end of a run and applies its row of the state table.
@@ -604,6 +629,16 @@ func (e *Engine) Complete(ctx context.Context, runID string, completion protocol
 	case tickets.RunSucceeded, tickets.RunFailed, tickets.RunCancelled, tickets.RunTimedOut, tickets.RunWaiting:
 	default:
 		return fmt.Errorf("%w: unknown state %q", ErrInvalidCompletion, completion.State)
+	}
+	if _, err := e.Store.Run(ctx, runID); err != nil {
+		if errors.Is(err, tickets.ErrNotFound) {
+			obs, obsErr := e.Store.ScorerObservation(ctx, runID)
+			if obsErr != nil {
+				return obsErr
+			}
+			return e.completeScorer(ctx, obs, completion)
+		}
+		return err
 	}
 	if len(completion.Patch) > protocol.MaxPatchBytes {
 		return fmt.Errorf("%w: the patch is larger than %d bytes", ErrInvalidCompletion, protocol.MaxPatchBytes)
@@ -838,6 +873,13 @@ func (e *Engine) Complete(ctx context.Context, runID string, completion protocol
 	if transitioned && enqueuedTriggers > 0 {
 		e.deliverTriggersBestEffort(ctx, ticket.ID)
 	}
+	if transitioned && ticket.State == tickets.StateDone && ticket.PRState == tickets.PRMerged && ticket.MergedAt != nil {
+		mergeSHA := ""
+		if pr != nil && pr.Merged {
+			mergeSHA = pr.MergeSHA
+		}
+		e.enqueueScorerAfterMerge(ctx, ticket, mergeSHA)
+	}
 	return nil
 }
 
@@ -855,19 +897,19 @@ func (e *Engine) resolveTriggers(ctx context.Context, fac *factory.Factory, pare
 		return nil
 	}
 	if fac == nil {
-		fmt.Fprintf(e.Log, "machinist: ignoring triggers for job %s run %s: factory is not configured\n", parent.ID, run.ID)
+		e.logf("machinist: ignoring triggers for job %s run %s: factory is not configured\n", parent.ID, run.ID)
 		return nil
 	}
 	parentPreset, ok := fac.Preset(parent.Agent)
 	if !ok {
-		fmt.Fprintf(e.Log, "machinist: ignoring triggers for job %s run %s: parent preset %q not found\n", parent.ID, run.ID, parent.Agent)
+		e.logf("machinist: ignoring triggers for job %s run %s: parent preset %q not found\n", parent.ID, run.ID, parent.Agent)
 		return nil
 	}
 	minStepIdx := 0
 	if run.ResumeFromStep != "" {
 		minStepIdx = presetStepIndex(parentPreset.Steps, run.ResumeFromStep)
 		if minStepIdx < 0 {
-			fmt.Fprintf(e.Log, "machinist: ignoring triggers for job %s run %s: resume step %q not in preset %q\n", parent.ID, run.ID, run.ResumeFromStep, parent.Agent)
+			e.logf("machinist: ignoring triggers for job %s run %s: resume step %q not in preset %q\n", parent.ID, run.ID, run.ResumeFromStep, parent.Agent)
 			return nil
 		}
 	}
@@ -881,11 +923,11 @@ func (e *Engine) resolveTriggers(ctx context.Context, fac *factory.Factory, pare
 	if runStatus == tickets.RunWaiting {
 		gateIdx := presetStepIndex(parentPreset.Steps, gateStepName)
 		if gateStepName == "" || gateIdx < minStepIdx || gateIdx >= len(parentPreset.Steps) || parentPreset.Steps[gateIdx].Gate == nil {
-			fmt.Fprintf(e.Log, "machinist: ignoring triggers for job %s run %s: waiting gate step %q not declared in preset %q\n", parent.ID, run.ID, gateStepName, parent.Agent)
+			e.logf("machinist: ignoring triggers for job %s run %s: waiting gate step %q not declared in preset %q\n", parent.ID, run.ID, gateStepName, parent.Agent)
 			return nil
 		}
 		if gateIdx != maxStepIdx {
-			fmt.Fprintf(e.Log, "machinist: ignoring triggers for job %s run %s: waiting gate step %q skipped earlier gate %q in preset %q\n", parent.ID, run.ID, gateStepName, parentPreset.Steps[maxStepIdx].Name, parent.Agent)
+			e.logf("machinist: ignoring triggers for job %s run %s: waiting gate step %q skipped earlier gate %q in preset %q\n", parent.ID, run.ID, gateStepName, parentPreset.Steps[maxStepIdx].Name, parent.Agent)
 			return nil
 		}
 	}
@@ -908,16 +950,16 @@ func (e *Engine) resolveTriggers(ctx context.Context, fac *factory.Factory, pare
 		seen[trig.Step] = struct{}{}
 		declared, ok := allowed[trig.Step]
 		if !ok {
-			fmt.Fprintf(e.Log, "machinist: ignoring unauthorized trigger step %q for job %s run %s (preset %q)\n", trig.Step, parent.ID, run.ID, parent.Agent)
+			e.logf("machinist: ignoring unauthorized trigger step %q for job %s run %s (preset %q)\n", trig.Step, parent.ID, run.ID, parent.Agent)
 			continue
 		}
 		if trig.Preset != declared.Preset || !maps.Equal(trig.Vars, declared.Vars) {
-			fmt.Fprintf(e.Log, "machinist: ignoring mismatched trigger step %q for job %s run %s (got preset %q, want %q)\n", trig.Step, parent.ID, run.ID, trig.Preset, declared.Preset)
+			e.logf("machinist: ignoring mismatched trigger step %q for job %s run %s (got preset %q, want %q)\n", trig.Step, parent.ID, run.ID, trig.Preset, declared.Preset)
 			continue
 		}
 		targetPreset, ok := fac.Preset(declared.Preset)
 		if !ok {
-			fmt.Fprintf(e.Log, "machinist: ignoring trigger step %q for job %s run %s: target preset %q not found\n", trig.Step, parent.ID, run.ID, declared.Preset)
+			e.logf("machinist: ignoring trigger step %q for job %s run %s: target preset %q not found\n", trig.Step, parent.ID, run.ID, declared.Preset)
 			continue
 		}
 		if !promptLoaded {
@@ -963,7 +1005,7 @@ func (e *Engine) resolveOnMerge(ctx context.Context, fac *factory.Factory, paren
 	for idx, spec := range parentPreset.OnMerge {
 		targetPreset, ok := fac.Preset(spec.Preset)
 		if !ok {
-			fmt.Fprintf(e.Log, "machinist: ignoring on_merge[%d] for job %s: target preset %q not found\n", idx, parent.ID, spec.Preset)
+			e.logf("machinist: ignoring on_merge[%d] for job %s: target preset %q not found\n", idx, parent.ID, spec.Preset)
 			continue
 		}
 		childVars := buildChildVars(parent.Vars, targetPreset, spec.Vars)
@@ -1003,7 +1045,7 @@ func (e *Engine) deliverTriggersBestEffort(ctx context.Context, parentTicketID s
 	pending, err := e.Store.PendingTriggersForParent(ctx, parentTicketID)
 	if err != nil {
 		if ctx.Err() == nil {
-			fmt.Fprintf(e.Log, "machinist: load pending triggers for job %s: %v\n", parentTicketID, err)
+			e.logf("machinist: load pending triggers for job %s: %v\n", parentTicketID, err)
 		}
 		return
 	}
@@ -1033,13 +1075,13 @@ func (e *Engine) deliverPendingTriggers(ctx context.Context, pending []tickets.P
 		})
 		if err != nil {
 			if errors.Is(err, ErrPermanentTrigger) {
-				fmt.Fprintf(e.Log, "machinist: drop invalid trigger %s -> preset %s for job %s: %v\n", item.SourceKey, item.Preset, item.ParentTicketID, err)
+				e.logf("machinist: drop invalid trigger %s -> preset %s for job %s: %v\n", item.SourceKey, item.Preset, item.ParentTicketID, err)
 				if markErr := e.Store.MarkTriggerDelivered(ctx, item.SourceKey); markErr != nil {
 					failures = append(failures, fmt.Errorf("mark dropped trigger %s: %w", item.SourceKey, markErr))
 				}
 				continue
 			}
-			fmt.Fprintf(e.Log, "machinist: trigger %s -> preset %s for job %s: %v\n", item.SourceKey, item.Preset, item.ParentTicketID, err)
+			e.logf("machinist: trigger %s -> preset %s for job %s: %v\n", item.SourceKey, item.Preset, item.ParentTicketID, err)
 			failures = append(failures, fmt.Errorf("trigger %s: %w", item.SourceKey, err))
 			continue
 		}

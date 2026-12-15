@@ -176,6 +176,9 @@ func (s *Server) getTicket(w http.ResponseWriter, r *http.Request, _ string) {
 	if runsOn := effectiveRunsOnFrom(loaded, ticket); len(runsOn) > 0 {
 		detail["runs_on"] = runsOn
 	}
+	if scores, err := s.store.ScorerObservationsForTicket(r.Context(), id); err == nil && len(scores) > 0 {
+		detail["scores"] = scores
+	}
 	if len(runs) > 0 && runs[len(runs)-1].Status == tickets.RunQueued {
 		runners, _, err := s.store.Fleet(r.Context())
 		if err != nil {
@@ -194,6 +197,23 @@ func (s *Server) getTicket(w http.ResponseWriter, r *http.Request, _ string) {
 		}
 	}
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) ticketScores(w http.ResponseWriter, r *http.Request, _ string) {
+	id := r.PathValue("id")
+	if _, err := s.store.Ticket(r.Context(), id); err != nil {
+		writeTicketError(w, err)
+		return
+	}
+	scores, err := s.store.ScorerObservationsForTicket(r.Context(), id)
+	if err != nil {
+		writeTicketError(w, err)
+		return
+	}
+	if scores == nil {
+		scores = []tickets.ScorerObservation{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"scores": scores})
 }
 
 // childStepView is one step in a triggered child job's current/latest pipeline.
@@ -403,17 +423,34 @@ func (s *Server) childJobViews(ctx context.Context, parentID string, stateOf fun
 	if len(children) == 0 {
 		return nil, nil
 	}
+	childIDs := make([]string, len(children))
+	for i, child := range children {
+		childIDs[i] = child.ID
+	}
+	runsByTicket, err := s.store.RunsByTicketIDs(ctx, childIDs)
+	if err != nil {
+		return nil, err
+	}
+	keysByTicket, err := s.store.RequestKeysByTicketIDs(ctx, childIDs)
+	if err != nil {
+		return nil, err
+	}
+	var messageIDs []string
+	for _, child := range children {
+		if child.State == tickets.StateFailed || child.State == tickets.StateCancelled {
+			messageIDs = append(messageIDs, child.ID)
+		}
+	}
+	messagesByTicket, err := s.store.LatestMessagesByTicketIDs(ctx, messageIDs)
+	if err != nil {
+		return nil, err
+	}
+
 	views := make([]childJobView, 0, len(children))
 	for _, child := range children {
-		runs, err := s.store.Runs(ctx, child.ID)
-		if err != nil {
-			return nil, err
-		}
+		runs := runsByTicket[child.ID]
 		state := stateOf(child, runs)
-		requestKey, err := s.store.RequestKey(ctx, child.ID)
-		if err != nil {
-			return nil, err
-		}
+		requestKey := keysByTicket[child.ID]
 		var runnerName, summary, gateStep, gateMessage string
 		var startedSteps []string
 		if len(runs) > 0 {
@@ -430,11 +467,7 @@ func (s *Server) childJobViews(ctx context.Context, parentID string, stateOf fun
 			}
 		}
 		if summary == "" && (child.State == tickets.StateFailed || child.State == tickets.StateCancelled) {
-			msg, err := s.store.LatestMessage(ctx, child.ID)
-			if err != nil {
-				return nil, err
-			}
-			summary = strings.TrimSpace(msg)
+			summary = strings.TrimSpace(messagesByTicket[child.ID])
 		}
 		if child.State == tickets.StateWaiting && child.Gate != nil {
 			gateStep = child.Gate.Step
@@ -1178,10 +1211,12 @@ type triggerView struct {
 }
 
 // presetView is what the New job form and Settings show of a pipeline: its name,
-// what it does, any inheritance or model overrides, and its steps in order.
+// what it does, any inheritance or model overrides, where it is defined, and
+// its steps in order.
 type presetView struct {
 	Name          string                   `json:"name"`
 	Description   string                   `json:"description"`
+	Source        string                   `json:"source,omitempty"`
 	Extends       string                   `json:"extends,omitempty"`
 	Harness       string                   `json:"harness,omitempty"`
 	Model         string                   `json:"model,omitempty"`
@@ -1189,6 +1224,7 @@ type presetView struct {
 	TimeoutMillis int64                    `json:"timeout_millis,omitempty"`
 	Inputs        map[string]factory.Input `json:"inputs,omitempty"`
 	OnMerge       []triggerView            `json:"on_merge,omitempty"`
+	Scorers       []string                 `json:"scorers,omitempty"`
 	Steps         []presetStepView         `json:"steps"`
 }
 
@@ -1271,9 +1307,14 @@ func presetViews(loaded *factory.Factory) []presetView {
 				onMerge[i] = copied
 			}
 		}
+		var source string
+		if rel := loaded.PipelineSource(name); rel != "" {
+			source = "factory/" + rel
+		}
 		views = append(views, presetView{
 			Name:          name,
 			Description:   preset.Description,
+			Source:        source,
 			Extends:       preset.Extends,
 			Harness:       preset.Harness,
 			Model:         preset.Model,
@@ -1281,6 +1322,7 @@ func presetViews(loaded *factory.Factory) []presetView {
 			TimeoutMillis: preset.Timeout.Milliseconds(),
 			Inputs:        inputs,
 			OnMerge:       onMerge,
+			Scorers:       slices.Clone(preset.Scorers),
 			Steps:         presetStepViews(loaded, preset),
 		})
 	}

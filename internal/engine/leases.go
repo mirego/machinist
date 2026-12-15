@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"fmt"
 	"time"
 )
 
@@ -16,8 +15,13 @@ func (e *Engine) expireLeases(ctx context.Context) error {
 		return err
 	}
 	if expired > 0 {
-		fmt.Fprintf(e.Log, "machinist: %d runs lost their lease and were interrupted\n", expired)
-		e.pruneRunConfigs(ctx)
+		e.logf("machinist: %d runs lost their lease and were interrupted\n", expired)
 	}
+	if expiredScorers, err := e.Store.ExpireScorerLeases(ctx); err != nil {
+		e.logf("machinist: scorer: expire leases: %v\n", err)
+	} else if expiredScorers > 0 {
+		e.logf("machinist: %d scorer evaluations lost their lease and were marked unavailable\n", expiredScorers)
+	}
+	e.pruneRunConfigs(ctx)
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/owainlewis/machinist/internal/config"
 	"github.com/owainlewis/machinist/internal/factory"
+	"go.yaml.in/yaml/v3"
 )
 
 func repoRoot(t *testing.T) string {
@@ -88,9 +89,23 @@ func TestExampleConfigsAndFactoryLoad(t *testing.T) {
 
 	// Starter factory pipelines, agents, prompts, and scripts.
 	t.Run("examples/factory", func(t *testing.T) {
-		loaded, err := factory.Load(filepath.Join(root, "examples", "factory"))
+		factoryDir := filepath.Join(root, "examples", "factory")
+		layout, err := factory.DetectLayout(factoryDir)
+		if err != nil {
+			t.Fatalf("DetectLayout(examples/factory): %v", err)
+		}
+		if layout != factory.LayoutConsolidated {
+			t.Fatalf("layout = %v, want LayoutConsolidated", layout)
+		}
+		loaded, err := factory.Load(factoryDir)
 		if err != nil {
 			t.Fatalf("factory.Load(examples/factory): %v", err)
+		}
+		if loaded.SchemaVersion != factory.FactorySchemaVersion {
+			t.Fatalf("SchemaVersion = %q, want %q", loaded.SchemaVersion, factory.FactorySchemaVersion)
+		}
+		if len(loaded.Presets) != 1 {
+			t.Fatalf("shipped pipeline count = %d, want 1 (default only)", len(loaded.Presets))
 		}
 		pipeline, ok := loaded.Pipeline("default")
 		if !ok {
@@ -113,10 +128,54 @@ func TestExampleConfigsAndFactoryLoad(t *testing.T) {
 				t.Fatalf("agent %q missing from examples/factory/agents", agent)
 			}
 		}
+		if len(loaded.Scorers) != 0 || len(pipeline.Scorers) != 0 {
+			t.Fatalf("starter examples/factory must keep scoring off by default: factory.Scorers=%v default.Scorers=%v", loaded.Scorers, pipeline.Scorers)
+		}
 		for _, script := range []string{"checkout.sh", "review.sh", "revise.sh", "publish.sh", "merge-gate.sh"} {
 			if _, err := os.Stat(filepath.Join(root, "examples", "factory", "scripts", script)); err != nil {
 				t.Fatalf("script %q missing from examples/factory/scripts: %v", script, err)
 			}
+		}
+	})
+
+	// Opt-in post-completion scorer example.
+	t.Run("examples/scorers", func(t *testing.T) {
+		tmpFactory := t.TempDir()
+		if err := os.CopyFS(tmpFactory, os.DirFS(filepath.Join(root, "examples", "factory"))); err != nil {
+			t.Fatalf("copy examples/factory: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(tmpFactory, factory.ScorersDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rubric, err := os.ReadFile(filepath.Join(root, "examples", "scorers", "quality.md"))
+		if err != nil {
+			t.Fatalf("read examples/scorers/quality.md: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpFactory, factory.ScorersDir, "quality.md"), rubric, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		factoryYAML, err := os.ReadFile(filepath.Join(root, "examples", "scorers", "factory.yaml"))
+		if err != nil {
+			t.Fatalf("read examples/scorers/factory.yaml: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpFactory, factory.FactoryFileName), factoryYAML, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := factory.Load(tmpFactory)
+		if err != nil {
+			t.Fatalf("factory.Load(examples/scorers): %v", err)
+		}
+		if err := loaded.Validate("default", nil); err != nil {
+			t.Fatalf("Validate(examples/scorers): %v", err)
+		}
+		if def, ok := loaded.Pipeline("default"); !ok || !slices.Equal(def.Scorers, []string{"quality"}) {
+			t.Fatalf("default scorers = %v (ok=%v), want [quality]", def.Scorers, ok)
+		}
+		if off, ok := loaded.Pipeline("unscored"); !ok || len(off.Scorers) != 0 {
+			t.Fatalf("unscored scorers = %v (ok=%v), want empty", off.Scorers, ok)
+		}
+		if q, ok := loaded.Scorers["quality"]; !ok || q.SamplingRate != 25 || q.PassingScore != 2 || q.Harness != "codex" {
+			t.Fatalf("loaded quality scorer = %+v (ok=%v)", q, ok)
 		}
 	})
 
@@ -139,19 +198,149 @@ func TestExampleConfigsAndFactoryLoad(t *testing.T) {
 			}
 		}
 	})
+
+	// Starter automation recipes.
+	t.Run("examples/automations", func(t *testing.T) {
+		matches, err := filepath.Glob(filepath.Join(root, "examples", "automations", "*.md"))
+		if err != nil {
+			t.Fatalf("glob automations: %v", err)
+		}
+		if len(matches) == 0 {
+			t.Fatal("no automation recipes found in examples/automations")
+		}
+		tmpFactory := t.TempDir()
+		if err := os.CopyFS(tmpFactory, os.DirFS(filepath.Join(root, "examples", "factory"))); err != nil {
+			t.Fatalf("copy examples/factory: %v", err)
+		}
+		pipelineFiles, err := filepath.Glob(filepath.Join(root, "examples", "pipelines", "*.yaml"))
+		if err != nil {
+			t.Fatalf("glob pipelines: %v", err)
+		}
+		for _, src := range pipelineFiles {
+			body, err := os.ReadFile(src)
+			if err != nil {
+				t.Fatalf("read %s: %v", src, err)
+			}
+			name := strings.TrimSuffix(filepath.Base(src), filepath.Ext(src))
+			addPipelineToFactoryYAML(t, tmpFactory, name, string(body))
+		}
+		agentFiles, err := filepath.Glob(filepath.Join(root, "examples", "pipelines", "agents", "*.md"))
+		if err != nil {
+			t.Fatalf("glob pipeline agents: %v", err)
+		}
+		for _, src := range agentFiles {
+			body, err := os.ReadFile(src)
+			if err != nil {
+				t.Fatalf("read %s: %v", src, err)
+			}
+			dst := filepath.Join(tmpFactory, "agents", filepath.Base(src))
+			if err := os.WriteFile(dst, body, 0o644); err != nil {
+				t.Fatalf("write %s: %v", dst, err)
+			}
+		}
+		autoDir := filepath.Join(tmpFactory, "automations")
+		if err := os.MkdirAll(autoDir, 0o755); err != nil {
+			t.Fatalf("mkdir automations: %v", err)
+		}
+		for _, src := range matches {
+			body, err := os.ReadFile(src)
+			if err != nil {
+				t.Fatalf("read %s: %v", src, err)
+			}
+			dst := filepath.Join(autoDir, filepath.Base(src))
+			if err := os.WriteFile(dst, body, 0o644); err != nil {
+				t.Fatalf("write %s: %v", dst, err)
+			}
+		}
+		loaded, err := factory.Load(tmpFactory)
+		if err != nil {
+			t.Fatalf("factory.Load(examples/automations): %v", err)
+		}
+		if err := loaded.Validate("default", []string{"owainlewis/machinist"}); err != nil {
+			t.Fatalf("factory.Validate(examples/automations): %v", err)
+		}
+		var rsi *factory.Automation
+		for i := range loaded.Automations {
+			if loaded.Automations[i].Name == "rsi-nightly" {
+				rsi = &loaded.Automations[i]
+				break
+			}
+		}
+		if rsi == nil {
+			t.Fatal("rsi-nightly automation missing from loaded examples/automations")
+		}
+		if rsi.Cron == nil || rsi.Repo != "owainlewis/machinist" || rsi.Preset != "rsi-observe" || strings.TrimSpace(rsi.Prompt) == "" {
+			t.Fatalf("unexpected rsi-nightly automation: %+v", *rsi)
+		}
+	})
+}
+
+func assertStarterFactoryShipsSingleDefault(t *testing.T, root string) {
+	t.Helper()
+	factoryDir := filepath.Join(root, "examples", "factory")
+	if _, err := os.Stat(filepath.Join(factoryDir, factory.FactoryFileName)); err != nil {
+		t.Fatalf("examples/factory missing %s: %v", factory.FactoryFileName, err)
+	}
+	for _, legacyDir := range []string{"pipelines", "presets"} {
+		if _, err := os.Stat(filepath.Join(factoryDir, legacyDir)); !os.IsNotExist(err) {
+			t.Fatalf("examples/factory should not ship %s/ alongside %s (err=%v)", legacyDir, factory.FactoryFileName, err)
+		}
+	}
+	loaded, err := factory.Load(factoryDir)
+	if err != nil {
+		t.Fatalf("factory.Load(examples/factory): %v", err)
+	}
+	if len(loaded.Presets) != 1 {
+		t.Fatalf("shipped pipelines = %d, want only default", len(loaded.Presets))
+	}
+	if _, ok := loaded.Pipeline("default"); !ok {
+		t.Fatal("shipped factory.yaml missing default pipeline")
+	}
+}
+
+func addPipelineToFactoryYAML(t *testing.T, factoryDir, name, pipelineYAML string) {
+	t.Helper()
+	path := filepath.Join(factoryDir, factory.FactoryFileName)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var doc, item yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	if err := yaml.Unmarshal([]byte(pipelineYAML), &item); err != nil {
+		t.Fatalf("parse pipeline %s: %v", name, err)
+	}
+	root := doc.Content[0]
+	var pipelines *yaml.Node
+	for i := 0; i < len(root.Content); i += 2 {
+		if root.Content[i].Value == "pipelines" {
+			pipelines = root.Content[i+1]
+			break
+		}
+	}
+	if pipelines == nil || pipelines.Kind != yaml.MappingNode {
+		t.Fatalf("%s missing pipelines mapping", path)
+	}
+	pipelines.Content = append(pipelines.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name},
+		item.Content[0],
+	)
+	updated, err := yaml.Marshal(&doc)
+	if err != nil {
+		t.Fatalf("encode %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, updated, 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
 }
 
 func TestWorkedExamplePipelinesLoad(t *testing.T) {
 	root := repoRoot(t)
 
-	// Verify examples/factory still ships only the default pipeline.
-	shippedPipelines, err := filepath.Glob(filepath.Join(root, "examples", "factory", "pipelines", "*.yaml"))
-	if err != nil {
-		t.Fatalf("glob shipped pipelines: %v", err)
-	}
-	if len(shippedPipelines) != 1 || filepath.Base(shippedPipelines[0]) != "default.yaml" {
-		t.Fatalf("shipped pipelines = %v, want only default.yaml", shippedPipelines)
-	}
+	// Verify examples/factory still ships only the default pipeline in factory.yaml.
+	assertStarterFactoryShipsSingleDefault(t, root)
 
 	raw, err := os.ReadFile(filepath.Join(root, "docs", "factory.md"))
 	if err != nil {
@@ -159,8 +348,8 @@ func TestWorkedExamplePipelinesLoad(t *testing.T) {
 	}
 	doc := string(raw)
 
-	featureYAML := extractYAMLBlockAfterHeading(t, doc, "#### `factory/pipelines/feature.yaml`")
-	deployYAML := extractYAMLBlockAfterHeading(t, doc, "#### `factory/pipelines/deploy.yaml`")
+	featureYAML := extractYAMLBlockAfterHeading(t, doc, "#### `feature` pipeline")
+	deployYAML := extractYAMLBlockAfterHeading(t, doc, "#### `deploy` pipeline")
 
 	tmpFactory := t.TempDir()
 	if err := os.CopyFS(tmpFactory, os.DirFS(filepath.Join(root, "examples", "factory"))); err != nil {
@@ -170,12 +359,8 @@ func TestWorkedExamplePipelinesLoad(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmpFactory, "agents", "spec.md"), []byte(specAgent), 0o644); err != nil {
 		t.Fatalf("write spec agent: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(tmpFactory, "pipelines", "feature.yaml"), []byte(featureYAML), 0o644); err != nil {
-		t.Fatalf("write feature.yaml: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(tmpFactory, "pipelines", "deploy.yaml"), []byte(deployYAML), 0o644); err != nil {
-		t.Fatalf("write deploy.yaml: %v", err)
-	}
+	addPipelineToFactoryYAML(t, tmpFactory, "feature", featureYAML)
+	addPipelineToFactoryYAML(t, tmpFactory, "deploy", deployYAML)
 
 	loaded, err := factory.Load(tmpFactory)
 	if err != nil {
@@ -228,14 +413,8 @@ func TestWorkedExamplePipelinesLoad(t *testing.T) {
 func TestPipelineGalleryLoads(t *testing.T) {
 	root := repoRoot(t)
 
-	// Verify examples/factory still ships only the default pipeline (machinist init stays minimal).
-	shippedPipelines, err := filepath.Glob(filepath.Join(root, "examples", "factory", "pipelines", "*.yaml"))
-	if err != nil {
-		t.Fatalf("glob shipped pipelines: %v", err)
-	}
-	if len(shippedPipelines) != 1 || filepath.Base(shippedPipelines[0]) != "default.yaml" {
-		t.Fatalf("shipped pipelines = %v, want only default.yaml", shippedPipelines)
-	}
+	// Verify examples/factory still ships only the default pipeline in factory.yaml (machinist init stays minimal).
+	assertStarterFactoryShipsSingleDefault(t, root)
 
 	pipelineFiles, err := filepath.Glob(filepath.Join(root, "examples", "pipelines", "*.yaml"))
 	if err != nil {
@@ -268,15 +447,19 @@ func TestPipelineGalleryLoads(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", src, err)
 		}
-		dst := filepath.Join(tmpFactory, "pipelines", filepath.Base(src))
-		if err := os.WriteFile(dst, body, 0o644); err != nil {
-			t.Fatalf("write %s: %v", dst, err)
-		}
+		name := strings.TrimSuffix(filepath.Base(src), filepath.Ext(src))
+		addPipelineToFactoryYAML(t, tmpFactory, name, string(body))
 	}
 
 	loaded, err := factory.Load(tmpFactory)
 	if err != nil {
 		t.Fatalf("factory.Load(pipeline gallery): %v", err)
+	}
+
+	verify, ok := loaded.Pipeline("verify-before-publish")
+	if !ok || len(verify.Steps) < 4 || verify.Steps[1].Name != "implement" ||
+		verify.Steps[2].Run != "go test ./..." || verify.Steps[3].Name != "publish" {
+		t.Fatalf("expected Go tests between implementation and publication, got %+v", verify.Steps)
 	}
 
 	// Cross-model review recipe.
@@ -374,6 +557,27 @@ func TestPipelineGalleryLoads(t *testing.T) {
 		t.Fatalf("pr-only-observe merge step = %+v, want MACHINIST_AUTO_MERGE=false with --without-review --require-gate", mergeStep)
 	}
 
+	// RSI observe recipe.
+	rsiObserve, ok := loaded.Pipeline("rsi-observe")
+	if !ok {
+		t.Fatal("rsi-observe pipeline missing")
+	}
+	if rsiObserve.Extends != "default" {
+		t.Fatalf("rsi-observe.Extends = %q, want default", rsiObserve.Extends)
+	}
+	wantRSISteps := []string{"checkout", "implement", "review", "revise", "publish", "label-rsi", "merge-gate", "merge"}
+	gotRSISteps := make([]string, 0, len(rsiObserve.Steps))
+	for _, s := range rsiObserve.Steps {
+		gotRSISteps = append(gotRSISteps, s.Name)
+	}
+	if !slices.Equal(gotRSISteps, wantRSISteps) {
+		t.Fatalf("rsi-observe steps = %v, want %v", gotRSISteps, wantRSISteps)
+	}
+	rsiMerge := rsiObserve.Steps[len(rsiObserve.Steps)-1]
+	if rsiMerge.Name != "merge" || !strings.Contains(rsiMerge.Run, "MACHINIST_AUTO_MERGE=false") || !strings.Contains(rsiMerge.Run, "--require-gate") {
+		t.Fatalf("rsi-observe merge step = %+v, want MACHINIST_AUTO_MERGE=false with --require-gate", rsiMerge)
+	}
+
 	// Verify standalone recipes also load cleanly on their own without needing
 	// unrelated gallery pipelines.
 	for _, tc := range []struct {
@@ -384,6 +588,7 @@ func TestPipelineGalleryLoads(t *testing.T) {
 		{pipeline: "spec-and-build.yaml", agents: []string{"spec.md"}},
 		{pipeline: "staged-deploy.yaml"},
 		{pipeline: "pr-only-observe.yaml"},
+		{pipeline: "rsi-observe.yaml"},
 	} {
 		t.Run("standalone/"+tc.pipeline, func(t *testing.T) {
 			soloDir := t.TempDir()
@@ -403,9 +608,8 @@ func TestPipelineGalleryLoads(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read pipeline %s: %v", tc.pipeline, err)
 			}
-			if err := os.WriteFile(filepath.Join(soloDir, "pipelines", tc.pipeline), body, 0o644); err != nil {
-				t.Fatalf("write pipeline %s: %v", tc.pipeline, err)
-			}
+			name := strings.TrimSuffix(tc.pipeline, filepath.Ext(tc.pipeline))
+			addPipelineToFactoryYAML(t, soloDir, name, string(body))
 			if _, err := factory.Load(soloDir); err != nil {
 				t.Fatalf("factory.Load(%s): %v", tc.pipeline, err)
 			}

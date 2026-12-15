@@ -1,3 +1,5 @@
+import { initWorkshop } from './assembly.js';
+
 export function fallbackCopy(text, doc = document) {
   const input = doc.createElement('textarea');
   input.value = text;
@@ -36,16 +38,7 @@ export function toggleSound(video, button) {
 }
 
 if (typeof document !== 'undefined') {
-  const video = document.getElementById('explainer');
-  const soundButton = document.querySelector('[data-sound]');
-  if (video && soundButton) {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      video.removeAttribute('autoplay');
-      video.pause();
-      video.controls = true;
-    }
-    soundButton.addEventListener('click', () => toggleSound(video, soundButton));
-  }
+  initWorkshop();
 
   const copyButtons = document.querySelectorAll('[data-copy]');
 
@@ -54,7 +47,11 @@ if (typeof document !== 'undefined') {
       const label = button.querySelector('span');
       const showResult = (result) => {
         label.textContent = result;
-        window.setTimeout(() => { label.textContent = 'Copy'; }, 1600);
+        button.classList.add('is-copied');
+        window.setTimeout(() => {
+          label.textContent = 'Copy';
+          button.classList.remove('is-copied');
+        }, 1600);
       };
 
       try {

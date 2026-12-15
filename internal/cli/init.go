@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -16,6 +18,7 @@ import (
 	machinistexamples "github.com/owainlewis/machinist/examples"
 	"github.com/owainlewis/machinist/internal/config"
 	"github.com/owainlewis/machinist/internal/factory"
+	"github.com/owainlewis/machinist/internal/githubauth"
 	"github.com/owainlewis/machinist/internal/tickets"
 	"github.com/spf13/cobra"
 )
@@ -34,7 +37,6 @@ var (
 		"runner.yaml",
 	}
 	initHandlePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`)
-	initRepoPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`)
 )
 
 type initOptions struct {
@@ -80,7 +82,7 @@ func validateInitOptions(opts initOptions, handleChanged bool) (initOptions, err
 		repos := make([]string, 0, len(opts.repos))
 		for _, raw := range opts.repos {
 			repo := strings.TrimSpace(raw)
-			if !initRepoPattern.MatchString(repo) || strings.Contains(repo, "..") {
+			if !githubauth.ValidRepositoryName(repo) || strings.Contains(repo, "..") {
 				return initOptions{}, fmt.Errorf("invalid --repo %q: expected owner/name", raw)
 			}
 			if slices.ContainsFunc(repos, func(existing string) bool { return strings.EqualFold(existing, repo) }) {
@@ -110,6 +112,7 @@ func initializeMachinist(ctx context.Context, rawDirectory string, initOpts init
 		return err
 	}
 
+	keptFiles := map[string]bool{}
 	for _, name := range initialFiles {
 		body, err := machinistexamples.Files.ReadFile(name)
 		if err != nil {
@@ -119,8 +122,12 @@ func initializeMachinist(ctx context.Context, rawDirectory string, initOpts init
 		if err != nil {
 			return err
 		}
-		if err := installFile(directory, name, body, output); err != nil {
+		created, err := installFile(directory, name, body, output)
+		if err != nil {
 			return err
+		}
+		if !created {
+			keptFiles[name] = true
 		}
 	}
 	if err := installFactory(directory, output); err != nil {
@@ -129,9 +136,15 @@ func initializeMachinist(ctx context.Context, rawDirectory string, initOpts init
 	if err := installRunnerToken(ctx, directory, output); err != nil {
 		return err
 	}
+	if keptFiles["config.yaml"] && (initOpts.handle != "" || len(initOpts.repos) > 0) {
+		fmt.Fprintln(output, "note: config.yaml already existed, so --handle/--repo flags were not applied")
+	}
+	if keptFiles["runner.yaml"] && initOpts.login {
+		fmt.Fprintln(output, "note: runner.yaml already existed, so --login was not applied")
+	}
 	fmt.Fprintf(output, "Machinist configuration is ready in %s\n", directory)
 	fmt.Fprintf(output, "Commit config.yaml, runner.yaml and factory/. %s/ holds the database and tokens and stays out of git.\n", config.StateDir)
-	printInitNextSteps(output, rawDirectory, initOpts)
+	printInitNextSteps(output, rawDirectory, directory, initOpts, keptFiles)
 	return nil
 }
 
@@ -181,10 +194,12 @@ func customizeInitRunner(body []byte, opts initOptions) ([]byte, error) {
 	return body, nil
 }
 
-func printInitNextSteps(output io.Writer, rawDirectory string, opts initOptions) {
+func printInitNextSteps(output io.Writer, rawDirectory, directory string, opts initOptions, keptFiles map[string]bool) {
 	fmt.Fprintln(output, "\nNext steps:")
 	step := 1
-	if rawDirectory != "." {
+	cwd, cwdErr := os.Getwd()
+	sameDir := rawDirectory == "." || (cwdErr == nil && filepath.Clean(cwd) == filepath.Clean(directory))
+	if !sameDir {
 		target := rawDirectory
 		if strings.ContainsAny(target, " \t'\"\\") {
 			target = fmt.Sprintf("%q", target)
@@ -192,7 +207,15 @@ func printInitNextSteps(output io.Writer, rawDirectory string, opts initOptions)
 		fmt.Fprintf(output, "  %d. Enter the configuration directory:\n       cd %s\n", step, target)
 		step++
 	}
-	if note := initConfigStepNote(opts); note != "" {
+	effectiveOpts := opts
+	if keptFiles["config.yaml"] {
+		effectiveOpts.handle = ""
+		effectiveOpts.repos = nil
+	}
+	if keptFiles["runner.yaml"] {
+		effectiveOpts.login = false
+	}
+	if note := initConfigStepNote(effectiveOpts); note != "" {
 		fmt.Fprintf(output, "  %d. %s\n", step, note)
 		step++
 	}
@@ -261,59 +284,24 @@ func installFactory(directory string, output io.Writer) error {
 	if err := ensureDirectory(factoryDir); err != nil {
 		return err
 	}
-	shipped := factory.Shipped()
-	if err := fs.WalkDir(shipped, ".", func(rel string, entry fs.DirEntry, err error) error {
-		if err != nil {
+	starterFiles, err := factory.StarterFiles(factoryDir)
+	if err != nil {
+		return err
+	}
+	for _, rel := range slices.Sorted(maps.Keys(starterFiles)) {
+		if err := ensureSubdirectory(factoryDir, path.Dir(rel)); err != nil {
 			return err
-		}
-		if entry.IsDir() {
-			if rel == "." || rel == "pipelines" {
-				// Avoid creating an empty factory/pipelines directory on legacy
-				// factory/presets installations; parent directories are created
-				// when a file is actually installed.
-				return nil
-			}
-			return ensureDirectory(filepath.Join(factoryDir, filepath.FromSlash(rel)))
-		}
-		// If this is a legacy factory/presets/ installation, keep the existing
-		// preset file instead of creating a conflicting factory/pipelines/ copy.
-		if rest, ok := strings.CutPrefix(rel, "pipelines/"); ok {
-			targetPath := filepath.Join(factoryDir, filepath.FromSlash(rel))
-			if _, statErr := os.Lstat(targetPath); errors.Is(statErr, fs.ErrNotExist) {
-				legacyRel := "presets/" + rest
-				legacyPath := filepath.Join(factoryDir, filepath.FromSlash(legacyRel))
-				if info, legacyErr := os.Lstat(legacyPath); legacyErr == nil {
-					if !info.Mode().IsRegular() {
-						return fmt.Errorf("%s/%s already exists and is not a regular file", starterFactory, legacyRel)
-					}
-					fmt.Fprintf(output, "kept %s/%s\n", starterFactory, legacyRel)
-					return nil
-				} else if !errors.Is(legacyErr, fs.ErrNotExist) {
-					return fmt.Errorf("inspect existing %s/%s: %w", starterFactory, legacyRel, legacyErr)
-				}
-			} else if statErr != nil {
-				return fmt.Errorf("inspect existing %s/%s: %w", starterFactory, rel, statErr)
-			}
-		}
-		parent := filepath.Dir(filepath.Join(factoryDir, filepath.FromSlash(rel)))
-		if err := ensureDirectory(parent); err != nil {
-			return err
-		}
-		body, err := fs.ReadFile(shipped, rel)
-		if err != nil {
-			return fmt.Errorf("read default %s/%s: %w", starterFactory, rel, err)
 		}
 		installRel := starterFactory + "/" + rel
-		if err := installFile(directory, installRel, body, output); err != nil {
+		if _, err := installFile(directory, installRel, starterFiles[rel], output); err != nil {
 			return err
 		}
 		// Scripts are executable, so they can be run by hand too.
 		if strings.HasPrefix(rel, "scripts/") {
-			return os.Chmod(filepath.Join(directory, filepath.FromSlash(installRel)), 0o700)
+			if err := os.Chmod(filepath.Join(directory, filepath.FromSlash(installRel)), 0o700); err != nil {
+				return err
+			}
 		}
-		return nil
-	}); err != nil {
-		return err
 	}
 	written, err := factory.InitManifest(factoryDir)
 	if err != nil {
@@ -353,25 +341,26 @@ func installRunnerToken(ctx context.Context, directory string, output io.Writer)
 	if err != nil {
 		return fmt.Errorf("create runner token: %w", err)
 	}
-	return installFile(directory, runnerTokenFile, []byte(token+"\n"), output)
+	_, err = installFile(directory, runnerTokenFile, []byte(token+"\n"), output)
+	return err
 }
 
-func installFile(root, name string, body []byte, output io.Writer) error {
+func installFile(root, name string, body []byte, output io.Writer) (bool, error) {
 	path := filepath.Join(root, filepath.FromSlash(name))
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, fs.ErrExist) {
 		info, statErr := os.Lstat(path)
 		if statErr != nil {
-			return fmt.Errorf("inspect existing %s: %w", name, statErr)
+			return false, fmt.Errorf("inspect existing %s: %w", name, statErr)
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%s already exists and is not a regular file", name)
+			return false, fmt.Errorf("%s already exists and is not a regular file", name)
 		}
 		fmt.Fprintf(output, "kept %s\n", name)
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("create %s: %w", name, err)
+		return false, fmt.Errorf("create %s: %w", name, err)
 	}
 	written, writeErr := file.Write(body)
 	if writeErr == nil && written != len(body) {
@@ -382,9 +371,26 @@ func installFile(root, name string, body []byte, output io.Writer) error {
 	}
 	if writeErr != nil {
 		_ = os.Remove(path)
-		return fmt.Errorf("write %s: %w", name, writeErr)
+		return false, fmt.Errorf("write %s: %w", name, writeErr)
 	}
 	fmt.Fprintf(output, "created %s\n", name)
+	return true, nil
+}
+
+func ensureSubdirectory(root, relDir string) error {
+	if relDir == "" || relDir == "." {
+		return nil
+	}
+	current := root
+	for _, part := range strings.Split(relDir, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		if err := ensureDirectory(current); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

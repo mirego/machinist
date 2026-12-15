@@ -4,12 +4,7 @@ Machinist has one Go control plane with an embedded React UI, and any number of 
 
 ## Words we use
 
-- **Job:** one piece of work with one pipeline and one branch (`machinist/<job id>`). The Go code
-  and database still call a job a `ticket` (for example in `internal/tickets` and `tickets.db`).
-- **Run:** one attempt to execute a job on a runner, from the first step to the last. A job can
-  have more than one run when it is retried, rerun, or replied to.
-- **Step:** one shell command or agent inside a pipeline, run in order during a run.
-- **Runner:** a daemon that asks the control plane for runs and executes their steps.
+See [Machinist terminology](TERMINOLOGY.md) for the shared vocabulary and legacy names.
 
 ## Control plane and UI
 
@@ -44,13 +39,13 @@ any merge-gate verdict, and live output for every run. **Run again** adds an ent
 queues a new run on the same branch (and failed runs with a saved checkpoint can resume from a
 specific step). The **New job** form renders fields for any declared pipeline inputs and sends
 `POST /machinist/run`. Jobs start from the web app, [run API](docs/run-api.md),
-[MCP](docs/mcp.md) (`POST /mcp`), automations, linked triggers (`trigger:` / `on_merge:`), or
-[Linear](docs/linear.md).
+[MCP](docs/mcp.md) (`POST /mcp`), automations, linked triggers (`trigger:` / `on_merge:`),
+[GitHub Issues](docs/github-issues.md), or [Linear](docs/linear.md).
 
 ```mermaid
 flowchart LR
     Assign[Web app, Run API, MCP] --> Intake
-    Schedule[Automations & Linear] --> Intake
+    Schedule[Automations, GitHub Issues & Linear] --> Intake
     Intake --> Store[(SQLite or PostgreSQL)]
     Store --> Engine[Job engine & PR Steward]
     Engine --> Queue[Run queue]
@@ -151,8 +146,8 @@ The full state table is in the
 Work comes from the web app (**New job** and **Automations**), the [run API](docs/run-api.md)
 (`POST /machinist/run`), [MCP](docs/mcp.md) (`POST /mcp`, using bearer tokens with `read` or
 `run` scope), automation schedules, linked child triggers (`trigger:` steps and `on_merge:`),
-and [Linear](docs/linear.md). Each job records its source (`web`, `api`, `mcp`, `schedule`,
-`trigger`, or `linear`) and a link to the original issue or parent job when there is one; see
+[GitHub Issues](docs/github-issues.md), and [Linear](docs/linear.md). Each job records its source (`web`, `api`, `mcp`, `schedule`,
+`trigger`, `github`, or `linear`) and a link to the original issue or parent job when there is one; see
 [job sources](docs/designs/issue-sources.md).
 
 A tracker such as Linear implements `sources.Tracker`. `sources.Poller` polls every minute,
@@ -166,7 +161,8 @@ or `waiting` job. Sent updates live in `tracker_reports`, and the read position 
 cursor.
 
 Each request has a unique source key, so sending it twice has no effect. Machinist does not
-read GitHub comments. Every minute `engine.CheckPRs` checks GitHub for the pull request on each
+read GitHub pull request comments (when [GitHub Issues](docs/github-issues.md) intake is enabled,
+it does read follow-up comments from `allowed_users` on labeled issues). Every minute `engine.CheckPRs` checks GitHub for the pull request on each
 `pr_ready` job's branch. A merge or close moves the job to `done` with `pr_state` and
 `pr_state_at` set, fires any `on_merge` triggers on merge (passing `MACHINIST_MERGE_SHA`), and
 the tracker reports it on the next poll.
@@ -186,7 +182,15 @@ the control plane: poll, heartbeat, events, and complete. The last three check t
 belongs to that runner's token. A fifth route, `github-token`, gives a local runner a fresh
 GitHub App token before each step. Operator tokens cannot call runner routes. Each run has a
 10-minute lease stored in the database and renewed by heartbeats, so runs outlive control-plane
-restarts and a lost runner's job moves to another runner when the lease expires.
+restarts and a lost runner's job moves to another runner when the lease expires. A local runner
+that restarts after being killed is the exception: before it polls, it recovers each run left in
+its data directory. It stops processes with recorded owner markers across all runs before
+reporting cancellations, so a slow report cannot delay stopping another run. A shared lock
+inherited by each step blocks cleanup if its marker is invisible but the lock is still held.
+Recovery retains the run record for the next start when stopping, reporting or workspace
+cleanup fails. Runs with events but no owner records are left for operator inspection
+after upgrades. This is best-effort cleanup. A process that drops both the marker and the
+inherited file descriptor cannot be identified. The normal lease timeout still applies.
 
 Each poll reports the runner kind (`local`, `docker`, `docker (runsc)`, `docker-sandbox`, `tart`, or `kubernetes`), its
 slot count, and its harnesses. Runs are queued for the `steps` harness. A local runner checks
@@ -220,7 +224,7 @@ permissions are what limit a step.
 ## Configuration
 
 Machinist runs from one directory, normally a git repository. `config.yaml`, `runner.yaml`, and
-`factory/` (pipelines, agents, prompts, scripts, automations; legacy `factory/presets/` is also supported) are committed there. `.machinist/`
+`factory/` (`factory.yaml`, agents, prompts, scripts, automations; directory-based `factory/pipelines/` and legacy `factory/presets/` are also supported) are committed there. `.machinist/`
 holds the SQLite database, tokens, and workspaces, and git ignores it. Commands read the config
 in the current directory unless `--config` names one, and relative paths resolve from the
 config file's directory. Secrets come from the environment or secret files, never from
@@ -236,7 +240,7 @@ internal/config        YAML configuration loading and validation for control pla
 internal/tickets       jobs (tickets), runs, automations, users, sessions, invites, tokens, leases, in SQLite or PostgreSQL
 internal/engine        job state machine, run queue, leases, PR Steward, webhooks and posted messages
 internal/ship          merge-gate evaluation, check watcher, branch updates and merge handoff
-internal/sources       schedules, Linear poller and the single intake path
+internal/sources       schedules, GitHub Issues and Linear pollers, and the single intake path
 internal/ghclient      gh CLI wrapper, with no shell
 internal/githubapp     short-lived, one-repository tokens and bot identity from a GitHub App
 internal/githubauth    process-scoped GitHub credential environment for runners

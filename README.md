@@ -5,7 +5,7 @@ same predefined steps on machines you control: a laptop, a VM, Docker (with opti
 or Kubernetes. Everyone can see what is running and what is waiting on a person. It is
 early-access, open-source software.
 
-<a href=".github/assets/machinist-explainer.mp4"><img src=".github/assets/machinist-explainer.png" alt="Watch how Machinist works: a 50-second explainer with sound. A job is assigned from the web app or an issue tracker, a runner checks out the repository, an agent implements it, and Machinist opens the pull request, checks risk, merges it once checks pass, and moves the issue to Done." width="100%"></a>
+<a href=".github/assets/machinist-explainer.mp4"><img src=".github/assets/machinist-explainer.png" alt="Watch how Machinist works: a 28-second walkthrough showing a merged pull request, the Jobs board, live agent logs, a human approval gate, spend telemetry, and self-hosted runners." width="100%"></a>
 
 - **One place for the team.** One control plane holds every job. Anyone signed in can see
   what each job is doing, step by step, and open its pull request.
@@ -78,7 +78,7 @@ its configuration, so keep that directory in git and run every command below fro
 ```text
 config.yaml          the control plane
 runner.yaml          a local runner
-factory/pipelines/   the default pipeline, a short list of steps
+factory/factory.yaml the default pipeline, a short list of steps
 factory/agents/      the agents those steps run: harness, model and prompt
 factory/prompts/     rules every agent follows
 factory/scripts/     the shell those steps run
@@ -175,7 +175,7 @@ or a parallel merge causes a conflict, **PR Steward** starts a fix run on the sa
 `merge-gate` still comments its verdict on every pull request, and leaves every pull request
 open for a person. See [Merge gate and policy](docs/factory.md#merge-gate-and-policy),
 [Merge policies](docs/merge-policies.md), and [Pipeline recipes](docs/pipelines.md). Add a pipeline to
-`factory/pipelines/` only when a job needs different steps (legacy `factory/presets/` remains supported).
+`factory/factory.yaml` only when a job needs different steps (directory-based `factory/pipelines/` and legacy `factory/presets/` remain supported).
 
 ### Start jobs from GitHub Issues
 

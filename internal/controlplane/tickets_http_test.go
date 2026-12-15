@@ -65,8 +65,10 @@ func TestCreateTicketBadRequest(t *testing.T) {
 
 func TestListTicketsFiltersNewestFirst(t *testing.T) {
 	f := newFixture(t)
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	f.store.SetClock(func() time.Time { return now })
 	first := f.assign(t, "r1")
-	time.Sleep(2 * time.Millisecond)
+	now = now.Add(time.Second)
 	second := f.assign(t, "r2")
 	if _, _, err := f.store.Apply(t.Context(), second.ID, tickets.StateWorking, tickets.Transition{State: tickets.StateFailed}); err != nil {
 		t.Fatal(err)
@@ -727,8 +729,8 @@ func TestPresetsRouteListsEachPresetsSteps(t *testing.T) {
 	}
 	// Each step names its command, referenced scripts, and the agents it runs.
 	items := `[` +
-		`{"name":"default","description":"Do the work.","steps":[{"name":"work","run":"review.sh","scripts":[{"path":"scripts/review.sh","content":"#!/bin/sh\nmachinist agent review\nmachinist   agent revise\nmachinist agent ghost\n"}],"agents":[{"name":"review","harness":"agy","model":"gemini-4-neon-high"},{"name":"revise","harness":"codex"}]}]},` +
-		`{"name":"spec","description":"Write a spec.","steps":[{"name":"checkout","run":"checkout.sh","agents":[]},{"name":"write","run":"machinist agent writer","agents":[{"name":"writer","harness":"claude"}]}]}]`
+		`{"name":"default","description":"Do the work.","source":"factory/pipelines/default.yaml","steps":[{"name":"work","run":"review.sh","scripts":[{"path":"scripts/review.sh","content":"#!/bin/sh\nmachinist agent review\nmachinist   agent revise\nmachinist agent ghost\n"}],"agents":[{"name":"review","harness":"agy","model":"gemini-4-neon-high"},{"name":"revise","harness":"codex"}]}]},` +
+		`{"name":"spec","description":"Write a spec.","source":"factory/pipelines/spec.yaml","steps":[{"name":"checkout","run":"checkout.sh","agents":[]},{"name":"write","run":"machinist agent writer","agents":[{"name":"writer","harness":"claude"}]}]}]`
 	want := `{"default":"default","pipelines":` + items + `,"presets":` + items + `}`
 	if strings.TrimSpace(string(body)) != want {
 		t.Fatalf("body = %s\nwant = %s", body, want)
@@ -782,11 +784,11 @@ func TestPresetsRouteResolvesExtendsAndHarnessModelOverrides(t *testing.T) {
 		t.Fatalf("status = %d: %s", response.StatusCode, body)
 	}
 	items := `[` +
-		`{"name":"default","description":"Default pipeline.","timeout_millis":3600000,"steps":[` +
+		`{"name":"default","description":"Default pipeline.","source":"factory/pipelines/default.yaml","timeout_millis":3600000,"steps":[` +
 		`{"name":"checkout","run":"checkout.sh","timeout_millis":300000,"agents":[]},` +
 		`{"name":"implement","run":"machinist agent implement","agents":[{"name":"implement","harness":"claude"}]},` +
 		`{"name":"review","run":"review.sh","scripts":[{"path":"scripts/review.sh","content":"#!/bin/sh\nmachinist agent review\n"}],"agents":[{"name":"review","harness":"claude","model":"sonnet"}]}]},` +
-		`{"name":"neon","description":"Default pipeline on Antigravity (Gemini 4 Neon).","extends":"default","harness":"agy","model":"gemini-4-neon-high","timeout_millis":3600000,"steps":[` +
+		`{"name":"neon","description":"Default pipeline on Antigravity (Gemini 4 Neon).","source":"factory/pipelines/neon.yaml","extends":"default","harness":"agy","model":"gemini-4-neon-high","timeout_millis":3600000,"steps":[` +
 		`{"name":"checkout","run":"checkout.sh","timeout_millis":300000,"agents":[]},` +
 		`{"name":"implement","run":"machinist agent implement","agents":[{"name":"implement","harness":"agy","model":"gemini-4-neon-high"}]},` +
 		`{"name":"review","run":"review.sh","scripts":[{"path":"scripts/review.sh","content":"#!/bin/sh\nmachinist agent review\n"}],"agents":[{"name":"review","harness":"claude","model":"opus"}]}]}]`

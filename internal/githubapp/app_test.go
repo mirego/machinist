@@ -303,3 +303,14 @@ func TestTokenForReposRejectsEmptyAndCrossInstallationRepos(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestCommunityRepositoryToken(t *testing.T) {
+	app, fake := newApp(t)
+	fake.installed["owner/.github"] = 42
+	if _, err := app.Token(t.Context(), "owner/.github"); err != nil {
+		t.Fatal(err)
+	}
+	if repos, _ := json.Marshal(fake.tokenRequests[0]["repositories"]); string(repos) != `[".github"]` {
+		t.Fatalf("repositories = %s", repos)
+	}
+}
