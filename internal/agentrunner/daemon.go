@@ -94,6 +94,8 @@ func NewDaemon(runnerConfig config.Runner, executor Executor, log io.Writer) (*D
 		daemon.installed = append([]string(nil), runnerConfig.Docker.Harnesses...)
 	case runnerConfig.DockerSandbox != nil && len(runnerConfig.DockerSandbox.Harnesses) > 0:
 		daemon.installed = append([]string(nil), runnerConfig.DockerSandbox.Harnesses...)
+	case runnerConfig.Tart != nil && len(runnerConfig.Tart.Harnesses) > 0:
+		daemon.installed = append([]string(nil), runnerConfig.Tart.Harnesses...)
 	default:
 		if prober, ok := executor.(harnessProber); ok {
 			found, probeErr := prober.ProbeHarnesses(context.Background())

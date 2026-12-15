@@ -4,6 +4,7 @@ import (
 	"github.com/owainlewis/machinist/internal/config"
 	"github.com/owainlewis/machinist/internal/dockerrunner"
 	"github.com/owainlewis/machinist/internal/kuberunner"
+	"github.com/owainlewis/machinist/internal/tartrunner"
 	"github.com/spf13/cobra"
 )
 
@@ -35,6 +36,14 @@ func newSandboxCommand(options *commandOptions) *cobra.Command {
 	root.AddCommand(&cobra.Command{Use: "docker", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		return dockerrunner.Sandbox(cmd.Context(), dockerrunner.ExchangeDirectory, dockerrunner.WorkDirectory, dockerrunner.HomeDirectory)
 	}})
+	var tartExchange, tartWork, tartHome string
+	tartCmd := &cobra.Command{Use: "tart", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		return tartrunner.Sandbox(cmd.Context(), options.stdin, tartExchange, tartWork, tartHome)
+	}}
+	tartCmd.Flags().StringVar(&tartExchange, "exchange", tartrunner.DefaultExchangeDirectory, "Path to the mounted exchange directory")
+	tartCmd.Flags().StringVar(&tartWork, "work", tartrunner.DefaultWorkDirectory, "Path to the local work directory")
+	tartCmd.Flags().StringVar(&tartHome, "home", tartrunner.DefaultHomeDirectory, "Path to the isolated home directory")
+	root.AddCommand(tartCmd)
 	var allowed []string
 	proxy := &cobra.Command{Use: "proxy", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		return kuberunner.ServeProxy(cmd.Context(), ":3128", allowed)

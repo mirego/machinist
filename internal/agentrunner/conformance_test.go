@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,9 +25,10 @@ import (
 	"github.com/owainlewis/machinist/internal/kuberunner"
 	"github.com/owainlewis/machinist/internal/protocol"
 	"github.com/owainlewis/machinist/internal/runner"
+	"github.com/owainlewis/machinist/internal/tartrunner"
 )
 
-// TestMain lets this test binary stand in for kubectl/docker and for the
+// TestMain lets this test binary stand in for kubectl/docker/tart and for the
 // sandbox process they run, so the suite exercises the real connectors and sandboxes.
 func TestMain(m *testing.M) {
 	switch os.Getenv("MACHINIST_TEST_ROLE") {
@@ -38,6 +40,10 @@ func TestMain(m *testing.M) {
 		os.Exit(fakeDocker(os.Args[1:]))
 	case "docker-sandbox":
 		os.Exit(fakeDockerSandbox())
+	case "tart":
+		os.Exit(fakeTart(os.Args[1:]))
+	case "tart-sandbox":
+		os.Exit(fakeTartSandbox())
 	}
 	os.Exit(m.Run())
 }
@@ -518,7 +524,228 @@ func buildDocker(t *testing.T, data string) Executor {
 	return executor
 }
 
-var runnerTypes = []runnerType{{"local", buildLocal}, {"kubernetes", buildKubernetes}, {"docker", buildDocker}}
+func fakeTart(args []string) int {
+	state := os.Getenv("FAKE_TART_STATE")
+	fail := func(message string) int { fmt.Fprintln(os.Stderr, message); return 1 }
+	if len(args) == 0 {
+		return fail("fake tart: missing subcommand")
+	}
+	switch args[0] {
+	case "list":
+		type vm struct {
+			Source string `json:"Source"`
+			Name   string `json:"Name"`
+			State  string `json:"State"`
+		}
+		vms := []vm{{Source: "local", Name: "machinist-base", State: "stopped"}}
+		entries, _ := os.ReadDir(state)
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), "vm-") {
+				continue
+			}
+			name := strings.TrimPrefix(entry.Name(), "vm-")
+			vmState := "stopped"
+			if _, err := os.Stat(filepath.Join(state, "running-"+name)); err == nil {
+				vmState = "running"
+			}
+			vms = append(vms, vm{Source: "local", Name: name, State: vmState})
+		}
+		body, _ := json.Marshal(vms)
+		_, _ = os.Stdout.Write(body)
+		return 0
+	case "clone":
+		if len(args) < 3 {
+			return fail("fake tart clone: missing args")
+		}
+		_ = os.MkdirAll(filepath.Join(state, "vm-"+args[2]), 0o700)
+		return 0
+	case "set":
+		return 0
+	case "run":
+		var exchangeDir, vmName string
+		for _, arg := range args[1:] {
+			if v, ok := strings.CutPrefix(arg, "--dir=exchange:"); ok {
+				exchangeDir = v
+				continue
+			}
+			if !strings.HasPrefix(arg, "-") {
+				vmName = arg
+			}
+		}
+		if vmName == "" {
+			return fail("fake tart run: missing vm name")
+		}
+		vmDir := filepath.Join(state, "vm-"+vmName)
+		_ = os.MkdirAll(vmDir, 0o700)
+		_ = os.WriteFile(filepath.Join(vmDir, "exchange"), []byte(exchangeDir), 0o600)
+		runFlag := filepath.Join(state, "running-"+vmName)
+		_ = os.WriteFile(runFlag, nil, 0o600)
+		for {
+			if _, err := os.Stat(runFlag); err != nil {
+				return 0
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	case "stop":
+		if len(args) < 2 {
+			return fail("fake tart stop: missing vm name")
+		}
+		stopFakeTartVM(state, args[1])
+		return 0
+	case "delete":
+		if len(args) < 2 {
+			return fail("fake tart delete: missing vm name")
+		}
+		stopFakeTartVM(state, args[1])
+		_ = os.RemoveAll(filepath.Join(state, "vm-"+args[1]))
+		return 0
+	case "exec":
+		rest := args[1:]
+		if len(rest) > 0 && rest[0] == "-i" {
+			rest = rest[1:]
+		}
+		if len(rest) < 2 {
+			return fail("fake tart exec: missing args")
+		}
+		vmName := rest[0]
+		cmdArgs := rest[1:]
+		if cmdArgs[0] == "/usr/bin/true" {
+			if _, err := os.Stat(filepath.Join(state, "running-"+vmName)); err != nil {
+				return 1
+			}
+			return 0
+		}
+		if cmdArgs[0] == "/bin/sh" && len(cmdArgs) >= 3 && cmdArgs[1] == "-c" {
+			if probed := os.Getenv("FAKE_TART_HARNESSES"); probed != "" {
+				for _, h := range strings.Split(probed, ",") {
+					fmt.Println(strings.TrimSpace(h))
+				}
+				return 0
+			}
+			return 0
+		}
+		vmDir := filepath.Join(state, "vm-"+vmName)
+		exchangeBytes, err := os.ReadFile(filepath.Join(vmDir, "exchange"))
+		if err != nil {
+			return fail("fake tart exec: missing exchange path")
+		}
+		workDir := filepath.Join(vmDir, "work")
+		homeDir := filepath.Join(vmDir, "home")
+		_ = os.MkdirAll(workDir, 0o700)
+		_ = os.MkdirAll(homeDir, 0o700)
+
+		binary, err := os.Executable()
+		if err != nil {
+			return fail(err.Error())
+		}
+		proc := exec.Command(binary)
+		proc.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"MACHINIST_TEST_ROLE=tart-sandbox",
+			"FAKE_TART_EXCHANGE=" + strings.TrimSpace(string(exchangeBytes)),
+			"FAKE_TART_WORK=" + workDir,
+			"FAKE_TART_HOME=" + homeDir,
+		}
+		proc.Stdin = os.Stdin
+		proc.Stdout = os.Stdout
+		proc.Stderr = os.Stderr
+		proc.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := proc.Start(); err != nil {
+			return fail(err.Error())
+		}
+		pidFile := filepath.Join(state, "exec-pid-"+vmName)
+		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(proc.Process.Pid)), 0o600)
+		err = proc.Wait()
+		_ = os.Remove(pidFile)
+		if err != nil {
+			return 1
+		}
+		return 0
+	default:
+		return fail("fake tart: unknown subcommand: " + args[0])
+	}
+}
+
+func stopFakeTartVM(state, name string) {
+	_ = os.Remove(filepath.Join(state, "running-"+name))
+	pidFile := filepath.Join(state, "exec-pid-"+name)
+	body, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(body)))
+	if pid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if syscall.Kill(-pid, 0) != nil {
+			_ = os.Remove(pidFile)
+			return
+		}
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	_ = os.Remove(pidFile)
+}
+
+func fakeTartSandbox() int {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	err := tartrunner.Sandbox(
+		ctx,
+		os.Stdin,
+		os.Getenv("FAKE_TART_EXCHANGE"),
+		os.Getenv("FAKE_TART_WORK"),
+		os.Getenv("FAKE_TART_HOME"),
+	)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func installFakeTart(t *testing.T, harnesses string) (string, string) {
+	t.Helper()
+	bin := t.TempDir()
+	state := t.TempDir()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tartPath := filepath.Join(bin, "tart")
+	script := fmt.Sprintf("#!/bin/sh\nMACHINIST_TEST_ROLE=tart FAKE_TART_STATE=%q FAKE_TART_HARNESSES=%q exec %q \"$@\"\n", state, harnesses, binary)
+	if err := os.WriteFile(tartPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return tartPath, state
+}
+
+func buildTart(t *testing.T, data string) Executor {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		t.Skip("tart runner conformance requires darwin")
+	}
+	tartPath, _ := installFakeTart(t, "claude,codex")
+	t.Setenv("GH_TOKEN", "fixture-github")
+	t.Setenv("ANTHROPIC_API_KEY", "fixture-anthropic")
+	t.Setenv("MACHINIST_PARENT_SECRET", "must-not-leak")
+	executor, err := NewTart(t.Context(), config.Runner{
+		DataDirectory: data,
+		Slots:         1,
+		Tart: &config.Tart{
+			Image:  "machinist-base",
+			Binary: tartPath,
+			Env:    []string{"ANTHROPIC_API_KEY"},
+		},
+	}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return executor
+}
+
+var runnerTypes = []runnerType{{"local", buildLocal}, {"kubernetes", buildKubernetes}, {"docker", buildDocker}, {"tart", buildTart}}
 
 func conformanceRequest(steps ...runner.Step) runner.RunRequest {
 	return runner.RunRequest{
