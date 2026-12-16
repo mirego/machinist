@@ -236,13 +236,18 @@ func TestGateApproveAndDenyHTTP(t *testing.T) {
 		t.Fatalf("get waiting ticket = %d: %s", resp.StatusCode, body)
 	}
 	var ticketDetail struct {
-		Ticket tickets.Ticket `json:"ticket"`
+		Ticket      tickets.Ticket   `json:"ticket"`
+		GateDetails *gateDetailsView `json:"gate_details"`
 	}
 	if err := json.Unmarshal(body, &ticketDetail); err != nil {
 		t.Fatal(err)
 	}
 	if ticketDetail.Ticket.State != tickets.StateWaiting || ticketDetail.Ticket.Gate == nil || ticketDetail.Ticket.Gate.Step != "approve-spec" || ticketDetail.Ticket.Gate.Message != "Build this spec?" || ticketDetail.Ticket.Gate.Details != "# Spec\nBuild feature X" {
 		t.Fatalf("ticket detail = %+v", ticketDetail.Ticket)
+	}
+	// The job page gets the details rendered; the raw text stays on the ticket.
+	if ticketDetail.GateDetails == nil || ticketDetail.GateDetails.Intro != "<h1>Spec</h1>\n<p>Build feature X</p>\n" {
+		t.Fatalf("gate details = %+v", ticketDetail.GateDetails)
 	}
 
 	// Malformed JSON returns 400.
@@ -334,12 +339,13 @@ func TestGateApproveAndDenyHTTP(t *testing.T) {
 		t.Fatalf("get denied ticket = %d: %s", resp.StatusCode, body)
 	}
 	var deniedDetail struct {
-		Ticket tickets.Ticket `json:"ticket"`
+		Ticket      tickets.Ticket   `json:"ticket"`
+		GateDetails *gateDetailsView `json:"gate_details"`
 	}
 	if err := json.Unmarshal(body, &deniedDetail); err != nil {
 		t.Fatal(err)
 	}
-	if deniedDetail.Ticket.Gate == nil || deniedDetail.Ticket.Gate.Decision != tickets.GateDecisionDenied || deniedDetail.Ticket.Gate.Reason != "needs rework" {
+	if deniedDetail.Ticket.Gate == nil || deniedDetail.Ticket.Gate.Decision != tickets.GateDecisionDenied || deniedDetail.Ticket.Gate.Reason != "needs rework" || deniedDetail.GateDetails != nil {
 		t.Fatalf("denied detail = %+v", deniedDetail.Ticket)
 	}
 

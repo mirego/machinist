@@ -347,7 +347,7 @@ Gate fields and syntax rules:
 - `details` is optional: a single safe filename inside `$MACHINIST_DIR` matching
   `^[A-Za-z0-9][A-Za-z0-9_.-]*$` (no `/`, no `..`, no symlinks), read as a regular file up to
   `64 KiB`. If the file was not written, `details` is empty; if it is non-regular or over
-  `64 KiB`, the run fails.
+  `64 KiB`, the run fails. The job page renders the file as GitHub Flavored Markdown (see below).
 
 Load-time placement rules (checked after `extends` expansion):
 
@@ -365,8 +365,13 @@ How pause and resume work:
    runner frees its slot, deletes its workspace, and the control plane moves the job to `waiting`.
 2. **Notifications and visibility:** Waiting jobs appear in the Board's **Review** column with a
    `Gate` badge, increment the Dashboard's waiting count, and show a **Gate** panel on the job
-   page (displaying `message`, `details` in a safe `<pre>` block, timeout info, and **Approve** /
-   **Deny** controls with an optional reason). If `notify.webhook` is set, Machinist posts an alert
+   page (displaying `message`, `details`, timeout info, and **Approve** / **Deny** controls with an
+   optional reason, kept in view while you read). `details` is rendered as GitHub Flavored Markdown:
+   tables, task lists and bare URLs work, and a single line break is kept. Each `##` heading starts
+   a section that can be folded, and a document with more than two gets an outline. Raw HTML is
+   omitted, links open only `http`, `https` and `mailto` targets, and images appear as links, so
+   viewing a gate never loads a URL the step chose. **Source** shows the text as written; the Run
+   API and MCP return it unchanged. If `notify.webhook` is set, Machinist posts an alert
    with the static `gate.message` and job URL (never `details`). Jobs started from
    [GitHub Issues](github-issues.md) or [Linear](linear.md) also post a comment on the originating
    issue.

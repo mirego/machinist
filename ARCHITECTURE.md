@@ -33,8 +33,10 @@ Settings (stored in the `projects` table, active with no restart). Edits to `con
 `factory/` apply live via `machinist reload` (`POST /api/v1/reload`).
 
 A job page shows each step's state (including `waiting` on a gate and `Held` on `merge` when
-waiting for a person), a **Gate** panel with the gate's message, safe `<pre>` details, and
-**Approve** / **Deny** controls (for `admin`/`member` roles), parent and direct child job links,
+waiting for a person), a **Gate** panel with the gate's message, its details (Markdown the
+control plane renders server-side with goldmark: raw HTML omitted, only `http`/`https`/`mailto`
+links, images shown as links, folded at `##` headings, with a **Source** view of the text), and
+**Approve** / **Deny** controls that stay in view while the details scroll (for `admin`/`member` roles), parent and direct child job links,
 any merge-gate verdict, and live output for every run. **Run again** adds an entry to the job and
 queues a new run on the same branch (and failed runs with a saved checkpoint can resume from a
 specific step). The **New job** form renders fields for any declared pipeline inputs and sends

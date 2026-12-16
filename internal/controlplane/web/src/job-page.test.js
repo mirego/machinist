@@ -1342,3 +1342,74 @@ test("JobView displays Base branch only when base_branch is set", { timeout: 300
   const withBase = page({ ticket: { ...ticket, state: "done", base_branch: "release/1.2" }, runs: [] });
   assert.match(withBase, /<dt>Base branch<\/dt><dd><code>release\/1\.2<\/code><\/dd>/);
 });
+
+test("Gate details render as formatted sections with an outline, and Source shows the text as written", { timeout: 30000 }, async context => {
+  const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost/#/jobs/t_1" });
+  const previous = new Map();
+  for (const name of ["window", "document", "navigator", "HTMLElement", "MouseEvent", "Event", "fetch", "IS_REACT_ACT_ENVIRONMENT"]) {
+    previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    if (name in dom.window) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value: dom.window[name] });
+  }
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ events: [], cursor: 0 }) });
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "silent" });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  context.after(async () => {
+    await act(async () => root.unmount());
+    await server.close();
+    dom.window.close();
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  const { JobView } = await server.ssrLoadModule("/src/job-page.jsx");
+  const raw = "# Daily review\n\n## Decision\n\n1. Investigate\n\n## Checks\n\n- [ ] Backups\n\n## Detail\n\nMore.";
+  const detail = {
+    ticket: { ...ticket, state: "waiting", gate: { step: "approve", message: "Review ready.", details: raw, waiting_since: now } },
+    gate_details: {
+      intro: "<h1>Daily review</h1>\n",
+      sections: [
+        { title: "Decision", html: "<ol>\n<li>Investigate</li>\n</ol>\n" },
+        { title: "Checks", html: '<ul>\n<li><input disabled="" type="checkbox"> Backups</li>\n</ul>\n' },
+        { title: "Detail", html: "<p>More.</p>\n" },
+      ],
+    },
+    runs: [{ id: "run_1", status: "waiting", started_at: now, ended_at: now, stages: [{ name: "approve", kind: "gate", state: "waiting" }] }],
+  };
+  await act(async () => root.render(React.createElement(JobView, { detail, role: "member" })));
+
+  const panel = document.querySelector(".gate-panel");
+  assert.equal(panel.querySelector(".gate-markdown h1").textContent, "Daily review");
+  const sections = [...panel.querySelectorAll("details.gate-section")];
+  assert.deepEqual(sections.map(section => section.querySelector("summary").textContent), ["Decision", "Checks", "Detail"]);
+  assert.ok(sections.every(section => section.open), "every section starts open");
+  assert.equal(sections[1].querySelector('input[type="checkbox"]').disabled, true);
+  assert.equal(panel.querySelector("pre.gate-details"), null, "formatted view hides the raw text");
+  assert.deepEqual([...panel.querySelectorAll(".gate-outline-link")].map(link => link.textContent), ["Decision", "Checks", "Detail"]);
+  assert.ok(panel.lastElementChild.classList.contains("gate-panel-controls"), "Approve and Deny close the panel so they can stay in view");
+
+  // The outline reopens a folded section and scrolls to it.
+  let scrolled = null;
+  sections[2].scrollIntoView = function () { scrolled = this; };
+  sections[2].open = false;
+  const detailLink = [...panel.querySelectorAll(".gate-outline-link")].find(link => link.textContent === "Detail");
+  await act(async () => detailLink.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
+  assert.equal(sections[2].open, true);
+  assert.equal(scrolled, sections[2]);
+
+  const sourceButton = [...panel.querySelectorAll(".gate-document-view button")].find(button => button.textContent === "Source");
+  await act(async () => sourceButton.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
+  assert.equal(sourceButton.getAttribute("aria-pressed"), "true");
+  assert.equal(panel.querySelector("pre.gate-details").textContent, raw);
+  assert.equal(panel.querySelector(".gate-markdown"), null);
+  assert.equal(panel.querySelector(".gate-outline"), null, "the outline points into the formatted view only");
+
+  // A server that sends no rendering (or a short document) falls back cleanly.
+  await act(async () => root.render(React.createElement(JobView, { detail: { ...detail, gate_details: undefined }, role: "member" })));
+  assert.equal(document.querySelector(".gate-panel pre.gate-details").textContent, raw);
+  assert.equal(document.querySelector(".gate-document-view"), null);
+  await act(async () => root.render(React.createElement(JobView, { detail: { ...detail, gate_details: { ...detail.gate_details, sections: detail.gate_details.sections.slice(0, 2) } }, role: "member" })));
+  assert.equal(document.querySelector(".gate-outline"), null, "two sections need no outline");
+});
