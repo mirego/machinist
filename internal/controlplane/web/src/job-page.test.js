@@ -1391,14 +1391,19 @@ test("Gate details render as formatted sections with an outline, and Source show
   assert.deepEqual([...panel.querySelectorAll(".gate-outline-link")].map(link => link.textContent), ["Decision", "Checks", "Detail"]);
   assert.ok(panel.lastElementChild.classList.contains("gate-panel-controls"), "Approve and Deny close the panel so they can stay in view");
 
-  // The outline reopens a folded section and scrolls to it.
-  let scrolled = null;
-  sections[2].scrollIntoView = function () { scrolled = this; };
+  // The document scrolls in its own box, so the outline stays in view: a
+  // jump reopens a folded section and scrolls the box, not the page.
+  const box = panel.querySelector(".gate-markdown");
+  let scrolledTo = null;
+  box.scrollTo = options => { scrolledTo = options.top; };
+  sections[2].scrollIntoView = () => assert.fail("a jump must not scroll the page");
+  Object.defineProperty(sections[2], "offsetTop", { configurable: true, value: 420 });
   sections[2].open = false;
   const detailLink = [...panel.querySelectorAll(".gate-outline-link")].find(link => link.textContent === "Detail");
   await act(async () => detailLink.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
   assert.equal(sections[2].open, true);
-  assert.equal(scrolled, sections[2]);
+  assert.equal(scrolledTo, 412);
+  assert.ok(panel.querySelector(".gate-outline").compareDocumentPosition(box) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "the outline sits outside the scrolling box");
 
   const sourceButton = [...panel.querySelectorAll(".gate-document-view button")].find(button => button.textContent === "Source");
   await act(async () => sourceButton.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));

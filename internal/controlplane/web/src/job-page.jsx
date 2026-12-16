@@ -571,14 +571,19 @@ export function formatCountdown(value, now = Date.now()) {
 function GateDetails({ raw, view }) {
   const [source, setSource] = useState(false);
   const id = useId();
+  const documentRef = useRef(null);
   const sections = view?.sections || [];
   if (!view) return <pre className="gate-details">{raw}</pre>;
 
+  // The document scrolls inside a box of fixed height, so the outline stays
+  // in view: a jump scrolls that box, never the page.
   function jump(index) {
     const section = document.getElementById(`${id}-${index}`);
-    if (!section) return;
+    const box = documentRef.current;
+    if (!section || !box) return;
     section.open = true;
-    section.scrollIntoView({ block: "start", behavior: "smooth" });
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    box.scrollTo({ top: section.offsetTop - 8, behavior: reduce ? "auto" : "smooth" });
   }
 
   return <div className="gate-document">
@@ -593,7 +598,7 @@ function GateDetails({ raw, view }) {
     </div>
     {source
       ? <pre className="gate-details">{raw}</pre>
-      : <div className="gate-markdown">
+      : <div className="gate-markdown" ref={documentRef} tabIndex={0} aria-label="Gate details">
         {view.intro && <div className="markdown" dangerouslySetInnerHTML={{ __html: view.intro }} />}
         {sections.map((section, index) => <details key={index} id={`${id}-${index}`} className="gate-section" open>
           <summary><ChevronRight className="gate-section-chevron size-3.5" aria-hidden="true" /><h3>{section.title}</h3></summary>
