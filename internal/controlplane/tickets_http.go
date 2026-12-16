@@ -170,6 +170,11 @@ func (s *Server) getTicket(w http.ResponseWriter, r *http.Request, _ string) {
 	if ticket.ParentTicketID != "" {
 		detail["parent_id"] = ticket.ParentTicketID
 	}
+	if ticket.State == tickets.StateWaiting && ticket.Gate != nil {
+		if view := renderGateDetails(ticket.Gate.Details); view != nil {
+			detail["gate_details"] = view
+		}
+	}
 	if len(children) > 0 {
 		detail["children"] = children
 	}

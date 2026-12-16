@@ -317,7 +317,69 @@ a.source:hover span { text-decoration: underline; }
 .gate-panel-timeout { color: var(--warning); font-weight: 500; }
 .gate-panel-message { margin: 0; color: var(--foreground); font-weight: 500; }
 .gate-details { max-height: 360px; overflow: auto; margin: 0; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--background); padding: 12px 14px; color: var(--foreground); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
-.gate-panel-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+/* Controls stay at the bottom of the screen while a long gate document scrolls past. */
+.gate-panel-controls { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 -16px -13px; border-top: 1px solid color-mix(in srgb, var(--warning) 24%, var(--border)); border-radius: 0 0 10px 10px; background: color-mix(in srgb, var(--surface) 92%, transparent); padding: 10px 16px 12px; backdrop-filter: blur(8px); }
+.gate-panel-error { flex: 1 0 100%; margin: 0; }
+.gate-document { display: flex; flex-direction: column; gap: 10px; }
+.gate-document-bar { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; }
+.gate-document-view { flex: none; margin-left: auto; }
+.gate-document-view button { padding: 3px 9px; font-size: 12px; }
+.gate-outline { display: flex; min-width: 0; flex: 1 1 320px; flex-wrap: wrap; gap: 6px; }
+.gate-outline-link { max-width: 100%; overflow: hidden; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); padding: 2px 10px; color: var(--muted-foreground); font-size: 12px; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; transition: color .12s ease, border-color .12s ease; }
+.gate-outline-link:hover { border-color: color-mix(in srgb, var(--warning) 40%, var(--border)); color: var(--foreground); }
+/* A fixed height keeps the outline and view toggle beside the text while it scrolls. */
+.gate-markdown { position: relative; display: flex; max-height: min(62vh, 640px); flex-direction: column; gap: 4px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--background); padding: 14px 18px; }
+.gate-markdown:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.gate-document .gate-details { max-height: min(62vh, 640px); }
+.gate-markdown > * { flex: none; }
+.gate-section { border-top: 1px solid var(--border-subtle); padding-top: 4px; }
+.gate-markdown > .markdown + .gate-section, .gate-section + .gate-section { margin-top: 6px; }
+.gate-markdown > .gate-section:first-child { border-top: 0; padding-top: 0; }
+.gate-section > summary { display: flex; align-items: center; gap: 6px; padding: 6px 0; cursor: pointer; list-style: none; }
+.gate-section > summary::-webkit-details-marker { display: none; }
+.gate-section > summary h3 { margin: 0; color: var(--foreground); font-size: 14px; font-weight: 600; line-height: 20px; }
+.gate-section-chevron { flex: none; color: var(--muted-foreground); transition: transform .12s ease; }
+.gate-section[open] > summary .gate-section-chevron { transform: rotate(90deg); }
+.gate-section > .markdown { padding: 2px 0 8px 20px; }
+@media (prefers-reduced-motion: reduce) { .gate-section-chevron { transition: none; } }
+@media (max-width: 767px) {
+  /* Clear the fixed bottom navigation, as body padding does. */
+  .gate-panel-controls { bottom: calc(4.15rem + env(safe-area-inset-bottom)); }
+  .gate-outline { flex-wrap: nowrap; overflow-x: auto; margin-inline: -2px; padding: 2px; scrollbar-width: none; }
+  .gate-outline::-webkit-scrollbar { display: none; }
+  .gate-outline-link { flex: none; max-width: 70vw; }
+  .gate-markdown { padding: 12px 14px; }
+  .gate-section > .markdown { padding-left: 0; }
+}
+
+/* Markdown the control plane rendered and made safe, such as a gate's details. */
+.markdown { max-width: 88ch; color: var(--foreground); font-size: 13.5px; line-height: 1.6; overflow-wrap: anywhere; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown :where(p, ul, ol, table, pre, blockquote) { margin: 0 0 10px; }
+.markdown :where(h1, h2, h3, h4, h5, h6) { margin: 16px 0 6px; font-weight: 600; line-height: 1.35; }
+.markdown h1 { font-size: 17px; }
+.markdown h2 { font-size: 15px; }
+.markdown :where(h3, h4, h5, h6) { font-size: 13.5px; }
+.markdown :where(ul, ol) { padding-left: 22px; }
+.markdown ul { list-style: disc; }
+.markdown ol { list-style: decimal; }
+.markdown li + li { margin-top: 4px; }
+.markdown li > :where(p, ul, ol) { margin-bottom: 4px; }
+.markdown li:has(> input[type="checkbox"]) { list-style: none; margin-left: -20px; }
+.markdown input[type="checkbox"] { margin: 0 6px 0 0; vertical-align: -1px; accent-color: var(--success); }
+.markdown a { color: var(--info); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--info) 35%, transparent); text-underline-offset: 2px; }
+.markdown a:hover { text-decoration-color: currentColor; }
+.markdown strong { font-weight: 600; }
+.markdown :where(code) { border-radius: 4px; background: var(--muted); padding: 1px 5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.markdown pre { overflow: auto; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface); padding: 10px 12px; font-size: 12px; line-height: 1.55; }
+.markdown pre code { background: none; padding: 0; }
+.markdown blockquote { border-left: 3px solid var(--border); padding-left: 12px; color: var(--muted-foreground); }
+.markdown hr { margin: 14px 0; border: 0; border-top: 1px solid var(--border-subtle); }
+/* Cells keep words whole; a wide table scrolls sideways instead. */
+.markdown table { display: block; max-width: 100%; overflow-x: auto; overflow-wrap: normal; border-collapse: collapse; font-size: 12.5px; }
+.markdown :where(th, td) { border: 1px solid var(--border-subtle); padding: 5px 10px; text-align: left; vertical-align: top; }
+.markdown th { background: var(--surface); font-weight: 600; }
 .gate-reason-input { width: auto; flex: 1 1 240px; min-height: 30px; padding-block: 4px; font-size: 13px; }
 .gate-panel-buttons { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .merge-gate { display: flex; flex-direction: column; gap: 8px; }
@@ -503,10 +565,10 @@ a.source:hover span { text-decoration: underline; }
 .dashboard-tab-active { color: var(--foreground); }
 .dashboard-tab-active::after { position: absolute; right: 10px; bottom: -1px; left: 10px; height: 2px; border-radius: 2px; background: var(--primary); content: ""; }
 .dashboard-panel { display: flex; flex-direction: column; gap: 20px; }
-.dashboard-toggle { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; background: var(--background); padding: 2px; }
-.dashboard-toggle button { display: inline-flex; align-items: center; gap: 6px; border-radius: 7px; padding: 4px 10px; color: var(--muted-foreground); font-size: 12.5px; font-weight: 500; }
-.dashboard-toggle button:hover { color: var(--foreground); }
-.dashboard-toggle button[aria-pressed="true"] { background: var(--muted); color: var(--foreground); }
+.dashboard-toggle, .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; background: var(--background); padding: 2px; }
+.dashboard-toggle button, .segmented button { display: inline-flex; align-items: center; gap: 6px; border-radius: 7px; padding: 4px 10px; color: var(--muted-foreground); font-size: 12.5px; font-weight: 500; }
+.dashboard-toggle button:hover, .segmented button:hover { color: var(--foreground); }
+.dashboard-toggle button[aria-pressed="true"], .segmented button[aria-pressed="true"] { background: var(--muted); color: var(--foreground); }
 .range { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); padding: 2px; }
 .range button { display: inline-flex; align-items: center; gap: 6px; border-radius: 7px; padding: 5px 12px; color: var(--muted-foreground); font-size: 13px; font-weight: 500; }
 .range button:hover { color: var(--foreground); }

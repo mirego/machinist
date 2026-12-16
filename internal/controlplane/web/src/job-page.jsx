@@ -1,4 +1,4 @@
-import React, { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowUpRight, Ban, Check, ChevronRight, CircleAlert, CircleDashed, CirclePause, Copy, Download, LoaderCircle, Minus, Play, RotateCcw, ShieldAlert, ShieldCheck, Trash2, X, Zap } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { api, SignedOutError } from "./api.js";
@@ -563,9 +563,55 @@ export function formatCountdown(value, now = Date.now()) {
   return remHours ? `${days}d ${remHours}h` : `${days}d`;
 }
 
-// GatePanel shows a waiting job's approval gate, its details in a safe
-// scrollable <pre> block, wait/timeout timing, and Approve/Deny controls.
-function GatePanel({ ticket, canRun, onDone, onSignedOut }) {
+// GateDetails shows a gate's details file. The control plane renders its
+// Markdown into safe HTML (raw HTML omitted, http/https/mailto links only, no
+// images) and splits it at "##" headings, so a long review gets an outline and
+// sections a person can fold. Source shows the text as the step wrote it, and
+// is all there is when the server sent no rendering.
+function GateDetails({ raw, view }) {
+  const [source, setSource] = useState(false);
+  const id = useId();
+  const documentRef = useRef(null);
+  const sections = view?.sections || [];
+  if (!view) return <pre className="gate-details">{raw}</pre>;
+
+  // The document scrolls inside a box of fixed height, so the outline stays
+  // in view: a jump scrolls that box, never the page.
+  function jump(index) {
+    const section = document.getElementById(`${id}-${index}`);
+    const box = documentRef.current;
+    if (!section || !box) return;
+    section.open = true;
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    box.scrollTo({ top: section.offsetTop - 8, behavior: reduce ? "auto" : "smooth" });
+  }
+
+  return <div className="gate-document">
+    <div className="gate-document-bar">
+      {sections.length > 2 && !source && <nav className="gate-outline" aria-label="Details outline">
+        {sections.map((section, index) => <button key={index} type="button" className="gate-outline-link" onClick={() => jump(index)}>{section.title}</button>)}
+      </nav>}
+      <div className="segmented gate-document-view" role="group" aria-label="Show details as">
+        <button type="button" aria-pressed={!source} onClick={() => setSource(false)}>Formatted</button>
+        <button type="button" aria-pressed={source} onClick={() => setSource(true)}>Source</button>
+      </div>
+    </div>
+    {source
+      ? <pre className="gate-details">{raw}</pre>
+      : <div className="gate-markdown" ref={documentRef} tabIndex={0} aria-label="Gate details">
+        {view.intro && <div className="markdown" dangerouslySetInnerHTML={{ __html: view.intro }} />}
+        {sections.map((section, index) => <details key={index} id={`${id}-${index}`} className="gate-section" open>
+          <summary><ChevronRight className="gate-section-chevron size-3.5" aria-hidden="true" /><h3>{section.title}</h3></summary>
+          <div className="markdown" dangerouslySetInnerHTML={{ __html: section.html }} />
+        </details>)}
+      </div>}
+  </div>;
+}
+
+// GatePanel shows a waiting job's approval gate, its details, wait/timeout
+// timing, and Approve/Deny controls that stay in view while a long review is
+// read.
+function GatePanel({ ticket, details, canRun, onDone, onSignedOut }) {
   const gate = ticket.gate || {};
   const now = useNow(Boolean(gate.waiting_since || gate.timeout_at));
   const [reason, setReason] = useState("");
@@ -605,8 +651,9 @@ function GatePanel({ ticket, canRun, onDone, onSignedOut }) {
       </div>}
     </div>
     {gate.message && <p className="prose gate-panel-message">{gate.message}</p>}
-    {gate.details && <pre className="gate-details">{gate.details}</pre>}
+    {gate.details && <GateDetails raw={gate.details} view={details} />}
     {canRun && <div className="gate-panel-controls">
+      {error && <p className="form-error gate-panel-error" role="alert">{error}</p>}
       <input
         type="text"
         className="field-control gate-reason-input"
@@ -627,7 +674,6 @@ function GatePanel({ ticket, canRun, onDone, onSignedOut }) {
         </Button>
       </div>
     </div>}
-    {error && <p className="form-error" role="alert">{error}</p>}
   </section>;
 }
 
@@ -750,7 +796,7 @@ function CopyJobID({ jobID }) {
 export function JobView({ detail, role = "admin", error = "", onRetry, retrying = false, onChange, onSignedOut }) {
   const canRun = role !== "viewer";
   const isAdmin = role === "admin";
-  const { ticket, entries = [], runs = [], figures = null, steps: presetSteps = [], waiting_for: waitingFor = [], waiting_for_labels: waitingForLabels = [], runs_on: detailRunsOn = [], parent_id: detailParentID = "", children = [] } = detail;
+  const { ticket, entries = [], runs = [], figures = null, steps: presetSteps = [], waiting_for: waitingFor = [], waiting_for_labels: waitingForLabels = [], runs_on: detailRunsOn = [], parent_id: detailParentID = "", children = [], gate_details: gateDetails = null } = detail;
   const parentID = ticket.parent_ticket_id || detailParentID || "";
   const runsOn = detailRunsOn.length ? detailRunsOn : (ticket.runs_on || []);
   const jobInputs = Object.entries(ticket.vars || {})
@@ -814,7 +860,7 @@ export function JobView({ detail, role = "admin", error = "", onRetry, retrying 
       <div><dt>Created</dt><dd><time dateTime={ticket.created_at}>{relativeTime(ticket.created_at)}</time></dd></div>
     </dl>
     {waitingWarning && <p className="page-warning" role="status">{waitingWarning}</p>}
-    {state === "waiting" && <GatePanel key={`${ticket.id}:${ticket.gate?.step || ""}`} ticket={ticket} canRun={canRun} onDone={onChange} onSignedOut={onSignedOut} />}
+    {state === "waiting" && <GatePanel key={`${ticket.id}:${ticket.gate?.step || ""}`} ticket={ticket} details={gateDetails} canRun={canRun} onDone={onChange} onSignedOut={onSignedOut} />}
     {failure && <section className="panel job-failure" aria-labelledby="job-failure">
       <h2 id="job-failure" className="label"><CircleAlert className="size-3.5" aria-hidden="true" />Why it failed</h2>
       <p className="prose"><Linked text={failure} /></p>
