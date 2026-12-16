@@ -180,7 +180,12 @@ func TestExecuteStreamsEventsAndReadsResult(t *testing.T) {
 		Config:       config.DockerSandbox{Agent: "shell"},
 		RunnerID:     RunnerID(dataDir),
 		tailInterval: 10 * time.Millisecond,
-		getenv:       func(name string) string { if name == "GH_TOKEN" { return "test-token" }; return "" },
+		getenv: func(name string) string {
+			if name == "GH_TOKEN" {
+				return "test-token"
+			}
+			return ""
+		},
 		runCmd: func(_ context.Context, _ []string, _ int, args ...string) ([]byte, error) {
 			switch args[0] {
 			case "create":
