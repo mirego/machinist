@@ -87,13 +87,13 @@ type Connector struct {
 	RunnerID string
 
 	// Test hooks. Production code leaves these nil.
-	runCmd       func(ctx context.Context, env []string, limit int, args ...string) ([]byte, error)
-	startExec    func(env []string, args ...string) (sandboxProcess, error)
-	getenv       func(string) string
-	hostEnv      func() []string
-	tailInterval time.Duration
+	runCmd         func(ctx context.Context, env []string, limit int, args ...string) ([]byte, error)
+	startExec      func(env []string, args ...string) (sandboxProcess, error)
+	getenv         func(string) string
+	hostEnv        func() []string
+	tailInterval   time.Duration
 	setupAllowance time.Duration
-	cancelGrace  time.Duration
+	cancelGrace    time.Duration
 }
 
 func (c Connector) binary() string {

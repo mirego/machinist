@@ -538,7 +538,7 @@ func (s *Server) googleOAuthStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !cfg.Auth.Google.Enabled {
-		writeError(w, http.StatusNotFound, errors.New("Google OAuth is not enabled on this instance"))
+		writeError(w, http.StatusNotFound, errors.New("sign-in with Google is not enabled on this instance"))
 		return
 	}
 	returnTo := sanitizeReturnTo(r.URL.Query().Get("return_to"))
@@ -595,7 +595,7 @@ func (s *Server) googleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !cfg.Auth.Google.Enabled {
-		writeError(w, http.StatusNotFound, errors.New("Google OAuth is not enabled on this instance"))
+		writeError(w, http.StatusNotFound, errors.New("sign-in with Google is not enabled on this instance"))
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

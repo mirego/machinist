@@ -13,7 +13,7 @@ import (
 const defaultDockerSandboxAgent = "shell"
 
 var (
-	dockerSandboxMemoryPattern = regexp.MustCompile(`^[1-9][0-9]*([bkmgBKMG][iI]?[bB]?)?$`)
+	dockerSandboxMemoryPattern   = regexp.MustCompile(`^[1-9][0-9]*([bkmgBKMG][iI]?[bB]?)?$`)
 	dockerSandboxTemplatePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]*$`)
 )
 
