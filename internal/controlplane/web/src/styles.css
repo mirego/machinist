@@ -319,6 +319,7 @@ a.source:hover span { text-decoration: underline; }
 .gate-details { max-height: 360px; overflow: auto; margin: 0; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--background); padding: 12px 14px; color: var(--foreground); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Controls stay at the bottom of the screen while a long gate document scrolls past. */
 .gate-panel-controls { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 -16px -13px; border-top: 1px solid color-mix(in srgb, var(--warning) 24%, var(--border)); border-radius: 0 0 10px 10px; background: color-mix(in srgb, var(--surface) 92%, transparent); padding: 10px 16px 12px; backdrop-filter: blur(8px); }
+.gate-panel-error { flex: 1 0 100%; margin: 0; }
 .gate-document { display: flex; flex-direction: column; gap: 10px; }
 .gate-document-bar { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; }
 .gate-document-view { flex: none; margin-left: auto; }

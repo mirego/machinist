@@ -2,8 +2,10 @@ package controlplane
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -41,12 +43,44 @@ var gateMarkdown = goldmark.New(
 	),
 )
 
+// gateDetailsCacheSize bounds the rendered details kept in memory: a few
+// dozen jobs waiting at once, each up to the 64 KiB the runner allows.
+const gateDetailsCacheSize = 64
+
+// gateDetailsCache keeps rendered details by the SHA-256 of their text. The
+// job page asks for a waiting job every two seconds, and some 64 KiB inputs
+// take goldmark over a second, so each text is rendered once. A view is never
+// modified after it is stored.
+var gateDetailsCache = struct {
+	sync.Mutex
+	views map[[sha256.Size]byte]*gateDetailsView
+}{views: map[[sha256.Size]byte]*gateDetailsView{}}
+
 // renderGateDetails splits details at its top-level "##" headings and renders
-// each part. It returns nil for blank details.
+// each part, reusing an earlier rendering of the same text. It returns nil for
+// blank details.
 func renderGateDetails(details string) *gateDetailsView {
 	if strings.TrimSpace(details) == "" {
 		return nil
 	}
+	key := sha256.Sum256([]byte(details))
+	gateDetailsCache.Lock()
+	view, ok := gateDetailsCache.views[key]
+	gateDetailsCache.Unlock()
+	if ok {
+		return view
+	}
+	view = renderGateMarkdown(details)
+	gateDetailsCache.Lock()
+	if len(gateDetailsCache.views) >= gateDetailsCacheSize {
+		clear(gateDetailsCache.views)
+	}
+	gateDetailsCache.views[key] = view
+	gateDetailsCache.Unlock()
+	return view
+}
+
+func renderGateMarkdown(details string) *gateDetailsView {
 	source := []byte(details)
 	doc := gateMarkdown.Parser().Parse(text.NewReader(source))
 	view := &gateDetailsView{}
@@ -77,7 +111,8 @@ func renderGateDetails(details string) *gateDetailsView {
 	return view
 }
 
-// plainText is the visible text of an inline tree, such as a heading.
+// plainText is the visible text of an inline tree, such as a heading, with
+// backslash escapes and character references decoded.
 func plainText(node ast.Node, source []byte) string {
 	var b strings.Builder
 	_ = ast.Walk(node, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
@@ -86,7 +121,11 @@ func plainText(node ast.Node, source []byte) string {
 		}
 		switch n := n.(type) {
 		case *ast.Text:
-			b.Write(n.Segment.Value(source))
+			value := n.Segment.Value(source)
+			if !n.IsRaw() {
+				value = util.ResolveEntityNames(util.ResolveNumericReferences(util.UnescapePunctuations(value)))
+			}
+			b.Write(value)
 			if n.SoftLineBreak() || n.HardLineBreak() {
 				b.WriteByte(' ')
 			}
@@ -128,7 +167,8 @@ func safeHref(destination []byte) string {
 	default:
 		return ""
 	}
-	return string(util.EscapeHTML(util.URLEscape([]byte(parsed.String()), false)))
+	// String percent-encodes what the URL syntax needs, keeping IPv6 brackets.
+	return string(util.EscapeHTML([]byte(parsed.String())))
 }
 
 func openLink(w util.BufWriter, href string) {
@@ -181,7 +221,8 @@ func renderImage(w util.BufWriter, source []byte, node ast.Node, entering bool) 
 		label = string(image.Destination)
 	}
 	escaped := util.EscapeHTML([]byte(label))
-	if href := safeHref(image.Destination); href != "" {
+	// Inside a link, the label alone keeps anchors from nesting.
+	if href := safeHref(image.Destination); href != "" && !insideLink(node) {
 		openLink(w, href)
 		_, _ = w.Write(escaped)
 		_, _ = w.WriteString("</a>")
@@ -189,4 +230,13 @@ func renderImage(w util.BufWriter, source []byte, node ast.Node, entering bool) 
 		_, _ = w.Write(escaped)
 	}
 	return ast.WalkSkipChildren, nil
+}
+
+func insideLink(node ast.Node) bool {
+	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
+		if parent.Kind() == ast.KindLink {
+			return true
+		}
+	}
+	return false
 }

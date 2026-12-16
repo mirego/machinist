@@ -647,8 +647,8 @@ function GatePanel({ ticket, details, canRun, onDone, onSignedOut }) {
     </div>
     {gate.message && <p className="prose gate-panel-message">{gate.message}</p>}
     {gate.details && <GateDetails raw={gate.details} view={details} />}
-    {error && <p className="form-error" role="alert">{error}</p>}
     {canRun && <div className="gate-panel-controls">
+      {error && <p className="form-error gate-panel-error" role="alert">{error}</p>}
       <input
         type="text"
         className="field-control gate-reason-input"

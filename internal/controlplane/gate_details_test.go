@@ -1,8 +1,10 @@
 package controlplane
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // reviewFixture has the shape of a daily review that a script writes for a
@@ -97,6 +99,13 @@ func TestRenderGateDetailsNeutralizesUntrustedMarkup(t *testing.T) {
 		"email":              {"Write to ops@example.com", `<a href="mailto:ops@example.com" target="_blank" rel="noopener noreferrer nofollow">ops@example.com</a>`},
 		"escaped label":      {"[<b>x</b>](https://a.example.com)", `rel="noopener noreferrer nofollow"><!-- raw HTML omitted -->x<!-- raw HTML omitted --></a>`},
 		"encoded percent":    {"[x](https://a.example.com/a%20b)", `href="https://a.example.com/a%20b"`},
+		"reference link":     {"[x][r]\n\n[r]: javascript:alert(1)", "<p>x</p>"},
+		"entity scheme":      {"[x](&#106;avascript:alert(1))", "<p>x</p>"},
+		"entity autolink":    {"<&#106;avascript:alert(1)>", "<p>&lt;javascript:alert(1)&gt;</p>"},
+		"html in table":      {"| a |\n| - |\n| <img src=x onerror=alert(1)> |", "<td><!-- raw HTML omitted --></td>"},
+		"www link":           {"see www.example.com", `<a href="http://www.example.com" target="_blank" rel="noopener noreferrer nofollow">www.example.com</a>`},
+		"ipv6 host":          {"[x](http://[::1]:8080/a)", `href="http://[::1]:8080/a"`},
+		"linked image":       {"[![badge](https://a.example.com/b.svg)](https://a.example.com)", `<a href="https://a.example.com" target="_blank" rel="noopener noreferrer nofollow">badge</a>`},
 		"link title dropped": {`[x](https://a.example.com "t\" onclick=\"alert(1)")`, `<a href="https://a.example.com" target="_blank" rel="noopener noreferrer nofollow">x</a>`},
 	}
 	for name, tc := range cases {
@@ -115,18 +124,70 @@ func TestRenderGateDetailsNeutralizesUntrustedMarkup(t *testing.T) {
 	}
 }
 
+func TestRenderGateDetailsDecodesSectionTitles(t *testing.T) {
+	view := renderGateDetails("## Q&amp;A \\* <b>x</b> https://a.example.com\n\nbody\n\n## [Link](javascript:alert(1)) &#169;")
+	got := []string{view.Sections[0].Title, view.Sections[1].Title}
+	want := []string{"Q&A * x https://a.example.com", "Link ©"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("titles = %q, want %q", got, want)
+	}
+	if image := renderGateDetails("![R&amp;D](https://a.example.com/i.png)"); !strings.Contains(image.Intro, ">R&amp;D</a>") {
+		t.Fatalf("intro = %q, want the alt text escaped once", image.Intro)
+	}
+}
+
+// A step can write Markdown that goldmark takes over a second to render, and
+// the job page asks for a waiting job every two seconds: the text is rendered
+// once.
+func TestRenderGateDetailsRendersEachTextOnce(t *testing.T) {
+	slow := strings.Repeat("[a](", 16*1024)
+	first := renderGateDetails(slow)
+	start := time.Now()
+	second := renderGateDetails(slow)
+	if first != second {
+		t.Fatal("the same details were rendered twice")
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("cached render took %v", elapsed)
+	}
+	for i := range gateDetailsCacheSize + 1 {
+		renderGateDetails(fmt.Sprintf("entry %d", i))
+	}
+	gateDetailsCache.Lock()
+	size := len(gateDetailsCache.views)
+	gateDetailsCache.Unlock()
+	if size > gateDetailsCacheSize {
+		t.Fatalf("cache holds %d views, want at most %d", size, gateDetailsCacheSize)
+	}
+}
+
 func TestRenderGateDetailsBlankIsNil(t *testing.T) {
 	if view := renderGateDetails(" \n\t"); view != nil {
 		t.Fatalf("renderGateDetails(blank) = %+v, want nil", view)
 	}
 }
 
-// BenchmarkRenderGateDetails renders a details file at the 64 KiB limit the
-// runner enforces, as every poll of a waiting job's page does.
+// BenchmarkRenderGateDetails renders details files at the 64 KiB limit the
+// runner enforces: a long review, and input that is slow to parse. Polls of a
+// waiting job's page reuse the first rendering.
 func BenchmarkRenderGateDetails(b *testing.B) {
-	details := strings.Repeat(reviewFixture, 64*1024/len(reviewFixture))
-	b.SetBytes(int64(len(details)))
-	for b.Loop() {
-		renderGateDetails(details)
+	review := strings.Repeat(reviewFixture, 64*1024/len(reviewFixture))
+	for name, details := range map[string]string{
+		"review":       review,
+		"nested-links": strings.Repeat("[a](", 16*1024),
+		"quotes":       strings.Repeat("> ", 32*1024),
+	} {
+		b.Run(name+"/first", func(b *testing.B) {
+			b.SetBytes(int64(len(details)))
+			for b.Loop() {
+				renderGateMarkdown(details)
+			}
+		})
+		b.Run(name+"/poll", func(b *testing.B) {
+			renderGateDetails(details)
+			for b.Loop() {
+				renderGateDetails(details)
+			}
+		})
 	}
 }

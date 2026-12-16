@@ -770,6 +770,7 @@ test("GatePanel submits Approve and Deny with optional reason and refreshes, or 
   failNext = true;
   await act(async () => denyButton().dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
   assert.match(document.querySelector('.gate-panel [role="alert"]').textContent, /ticket is not waiting at a gate/);
+  assert.ok(document.querySelector('.gate-panel [role="alert"]').closest(".gate-panel-controls"), "a failed decision shows beside the buttons, which stay in view");
 });
 
 test("JobView renders parent job link and inline chained pipeline cards below the parent pipeline with child-aware polling", { timeout: 30000 }, async context => {
