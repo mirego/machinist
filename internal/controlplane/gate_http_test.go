@@ -847,3 +847,55 @@ func TestGateRequestChangesMCP(t *testing.T) {
 		t.Fatalf("request_changes result gate = %+v", detail.Gate)
 	}
 }
+
+func TestTicketDetailShowsRequestChangesState(t *testing.T) {
+	f := newFixture(t)
+	revisable := revisableFactory()
+	f.server.factory = revisable
+	f.server.engine.Factory = revisable
+	type detail struct {
+		GateRevise *struct {
+			Step         string   `json:"step"`
+			MaxRevisions int      `json:"max_revisions"`
+			Rerun        []string `json:"rerun"`
+		} `json:"gate_revise"`
+		GateRounds []tickets.GateRound `json:"gate_rounds"`
+	}
+	get := func(id string) detail {
+		t.Helper()
+		resp, body := f.call(t, http.MethodGet, "/api/v1/tickets/"+id, f.token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("get ticket = %d: %s", resp.StatusCode, body)
+		}
+		var got detail
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	waiting := pauseJobAtGate(t, f, "revise-detail", "# Review")
+	first := get(waiting.ID)
+	if first.GateRevise == nil || first.GateRevise.Step != "spec" || first.GateRevise.MaxRevisions != 2 || strings.Join(first.GateRevise.Rerun, ",") != "spec" || len(first.GateRounds) != 0 {
+		t.Fatalf("first pass = %+v rounds %+v", first.GateRevise, first.GateRounds)
+	}
+	if resp, body := f.call(t, http.MethodPost, "/api/v1/tickets/"+waiting.ID+"/request-changes", f.token, map[string]string{"feedback": "Shorter summary."}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("request changes = %d: %s", resp.StatusCode, body)
+	}
+	if working := get(waiting.ID); working.GateRevise != nil || working.GateRounds != nil {
+		t.Fatalf("a working job shows gate state: %+v", working)
+	}
+	pauseAgainAtGate(t, f, waiting.ID)
+	again := get(waiting.ID)
+	if again.GateRevise == nil || len(again.GateRounds) != 1 || again.GateRounds[0].Round != 1 || again.GateRounds[0].Feedback != "Shorter summary." {
+		t.Fatalf("second pass = %+v rounds %+v", again.GateRevise, again.GateRounds)
+	}
+
+	// A gate without revise offers nothing.
+	plainGates := gatedFactory()
+	f.server.factory = plainGates
+	f.server.engine.Factory = plainGates
+	if plain := get(pauseJobAtGate(t, f, "plain-detail", "spec").ID); plain.GateRevise != nil {
+		t.Fatalf("plain gate shows revise %+v", plain.GateRevise)
+	}
+}

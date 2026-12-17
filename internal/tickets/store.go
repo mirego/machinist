@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1786,7 +1787,7 @@ func (s *Store) RequestGateChanges(ctx context.Context, ticketID, by, feedback, 
 		}
 		now := s.now()
 		round := ticket.Gate.Revisions + 1
-		comment := fmt.Sprintf("Requested changes at gate %q (round %d): %s", ticket.Gate.Step, round, feedback)
+		comment := changesRequestedComment(ticket.Gate.Step, round, feedback)
 		if err = insertEntry(ctx, tx, ticketID, EntryComment, by, comment, nil, now); err != nil {
 			return err
 		}
@@ -1804,6 +1805,48 @@ func (s *Store) RequestGateChanges(ctx context.Context, ticketID, by, feedback, 
 		return err
 	})
 	return updated, err
+}
+
+// GateRound is one Request changes at a gate, as the job log records it.
+type GateRound struct {
+	Round    int       `json:"round"`
+	By       string    `json:"by"`
+	At       time.Time `json:"at"`
+	Feedback string    `json:"feedback"`
+}
+
+func changesRequestedPrefix(gateStep string) string {
+	return fmt.Sprintf("Requested changes at gate %q (round ", gateStep)
+}
+
+func changesRequestedComment(gateStep string, round int, feedback string) string {
+	return fmt.Sprintf("%s%d): %s", changesRequestedPrefix(gateStep), round, feedback)
+}
+
+// GateRounds returns the latest rounds Request changes recorded at gateStep,
+// oldest first, at most rounds of them: the ones of the gate's current stretch
+// when rounds is the gate's Revisions count.
+func GateRounds(entries []Entry, gateStep string, rounds int) []GateRound {
+	if rounds <= 0 || gateStep == "" {
+		return nil
+	}
+	prefix := changesRequestedPrefix(gateStep)
+	var found []GateRound
+	for _, entry := range entries {
+		if entry.Kind != EntryComment || !strings.HasPrefix(entry.Body, prefix) {
+			continue
+		}
+		number, feedback, ok := strings.Cut(strings.TrimPrefix(entry.Body, prefix), "): ")
+		round, err := strconv.Atoi(number)
+		if !ok || err != nil {
+			continue
+		}
+		found = append(found, GateRound{Round: round, By: entry.Author, At: entry.CreatedAt, Feedback: feedback})
+	}
+	if len(found) > rounds {
+		found = found[len(found)-rounds:]
+	}
+	return found
 }
 
 // DenyGate denies a ticket waiting at a human approval gate, recording the

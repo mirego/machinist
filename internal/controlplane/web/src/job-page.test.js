@@ -1419,3 +1419,95 @@ test("Gate details render as formatted sections with an outline, and Source show
   await act(async () => root.render(React.createElement(JobView, { detail: { ...detail, gate_details: { ...detail.gate_details, sections: detail.gate_details.sections.slice(0, 2) } }, role: "member" })));
   assert.equal(document.querySelector(".gate-outline"), null, "two sections need no outline");
 });
+
+test("Request changes sends feedback from the Gate panel when the gate has revise", { timeout: 30000 }, async context => {
+  const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost/#/jobs/t_1" });
+  const previous = new Map();
+  for (const name of ["window", "document", "navigator", "HTMLElement", "MouseEvent", "KeyboardEvent", "Event", "fetch", "IS_REACT_ACT_ENVIRONMENT"]) {
+    previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    if (name in dom.window) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value: dom.window[name] });
+  }
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url, method: init.method || "GET", body: init.body });
+    if (url.endsWith("/request-changes")) return { ok: true, status: 200, json: async () => ({ ...ticket, state: "working" }) };
+    return { ok: true, status: 200, json: async () => ({ events: [], cursor: 0 }) };
+  };
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "silent" });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  context.after(async () => {
+    await act(async () => root.unmount());
+    await server.close();
+    dom.window.close();
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  const { JobView } = await server.ssrLoadModule("/src/job-page.jsx");
+  let refreshed = 0;
+  const base = {
+    ticket: { ...ticket, state: "waiting", gate: { step: "approve", message: "Review ready.", details: "# Review", waiting_since: now, revisions: 1 } },
+    gate_revise: { step: "qualify", max_revisions: 3, rerun: ["qualify", "render"] },
+    gate_rounds: [{ round: 1, by: "alice", at: now, feedback: "Item 2 is a harmless scan:\nnote only." }],
+    runs: [{ id: "run_1", status: "waiting", started_at: now, ended_at: now, stages: [{ name: "approve", kind: "gate", state: "waiting" }] }],
+  };
+  const render = async (detail, role = "member") => act(async () => root.render(React.createElement(JobView, { detail, role, onChange: () => { refreshed++; } })));
+  const button = label => [...document.querySelectorAll(".gate-panel button")].find(b => b.textContent.trim() === label);
+  const click = async element => act(async () => element.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
+  const type = async (element, value) => act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value").set.call(element, value);
+    element.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+
+  await render(base);
+  assert.equal(document.querySelector(".gate-panel-round").textContent, "Round 1 of 3");
+  const rounds = document.querySelector(".gate-rounds");
+  assert.match(rounds.querySelector("summary").textContent, /Changes requested \(1\)/);
+  assert.equal(rounds.querySelector(".gate-round-feedback").textContent, "Item 2 is a harmless scan:\nnote only.");
+  assert.match(rounds.querySelector(".gate-round-meta").textContent, /Round 1 · alice/);
+
+  // Opening the composer swaps the bar for the feedback field.
+  await click(button("Request changes"));
+  const field = document.querySelector(".gate-feedback-input");
+  assert.ok(field, "the feedback field opens");
+  assert.equal(document.querySelector(".gate-reason-input"), null, "approve and deny step aside while writing");
+  assert.match(document.querySelector(".gate-feedback-hint").textContent, /Runs qualify → render again, then this gate reopens\. 2 of 3 rounds left\./);
+  assert.equal(button("Send").disabled, true, "empty feedback cannot be sent");
+
+  // Escape goes back to Approve and Deny.
+  await act(async () => field.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  assert.ok(button("Approve"), "escape cancels");
+
+  // Feedback over the limit is flagged and cannot be sent.
+  await click(button("Request changes"));
+  await type(document.querySelector(".gate-feedback-input"), "é".repeat(2049));
+  assert.match(document.querySelector(".gate-feedback-hint").textContent, /Too long: 4098 of 4096 bytes\./);
+  assert.equal(button("Send").disabled, true);
+
+  await type(document.querySelector(".gate-feedback-input"), "  Item 3 is tracked in #2238.  ");
+  await click(button("Send"));
+  const sent = calls.find(call => call.url.endsWith("/request-changes"));
+  assert.ok(sent, "Send posts the request");
+  assert.equal(sent.url, "/api/v1/tickets/t_1/request-changes");
+  assert.equal(sent.method, "POST");
+  assert.deepEqual(JSON.parse(sent.body), { feedback: "Item 3 is tracked in #2238." });
+  assert.equal(refreshed, 1);
+  assert.ok(button("Approve"), "the bar returns to its decisions after sending");
+
+  // Every round used: the button stays visible but disabled.
+  await render({ ...base, ticket: { ...base.ticket, gate: { ...base.ticket.gate, revisions: 3 } } });
+  const exhausted = button("Request changes");
+  assert.equal(exhausted.disabled, true);
+  assert.match(exhausted.title, /All 3 Request changes rounds are used/);
+
+  // Viewers see the rounds but cannot request changes; a gate without revise offers nothing.
+  await render(base, "viewer");
+  assert.equal(button("Request changes"), undefined);
+  assert.ok(document.querySelector(".gate-rounds"));
+  await render({ ...base, gate_revise: null, gate_rounds: [] });
+  assert.equal(button("Request changes"), undefined);
+  assert.equal(document.querySelector(".gate-panel-round"), null);
+});

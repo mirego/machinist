@@ -1,5 +1,5 @@
 import React, { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowUpRight, Ban, Check, ChevronRight, CircleAlert, CircleDashed, CirclePause, Copy, Download, LoaderCircle, Minus, Play, RotateCcw, ShieldAlert, ShieldCheck, Trash2, X, Zap } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Ban, Check, ChevronRight, CircleAlert, CircleDashed, CirclePause, Copy, Download, LoaderCircle, MessageSquareText, Minus, Play, RotateCcw, SendHorizontal, ShieldAlert, ShieldCheck, Trash2, X, Zap } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { api, SignedOutError } from "./api.js";
 import { AgentBadges } from "./agent-badge.jsx";
@@ -608,24 +608,50 @@ function GateDetails({ raw, view }) {
   </div>;
 }
 
+// maxGateFeedbackBytes matches the control plane's limit on the feedback of
+// one Request changes round.
+export const maxGateFeedbackBytes = 4096;
+
+// GateRounds lists the Request changes already sent at this gate, newest
+// first, so the approver reads the new version knowing what was asked.
+function GateRounds({ rounds, now }) {
+  if (!rounds.length) return null;
+  return <details className="gate-rounds">
+    <summary><ChevronRight className="gate-section-chevron size-3.5" aria-hidden="true" />Changes requested ({rounds.length})</summary>
+    <ol>{[...rounds].reverse().map(round => <li key={round.round}>
+      <p className="gate-round-meta">Round {round.round}{round.by && <> · {round.by}</>}{round.at && <> · <time dateTime={round.at}>{relativeTime(round.at, now)}</time></>}</p>
+      <p className="gate-round-feedback">{round.feedback}</p>
+    </li>)}</ol>
+  </details>;
+}
+
 // GatePanel shows a waiting job's approval gate, its details, wait/timeout
 // timing, and Approve/Deny controls that stay in view while a long review is
-// read.
-function GatePanel({ ticket, details, canRun, onDone, onSignedOut }) {
+// read. A gate with revise also offers Request changes: the approver writes
+// what should change and the job runs those steps again.
+function GatePanel({ ticket, details, revise = null, rounds = [], canRun, onDone, onSignedOut }) {
   const gate = ticket.gate || {};
   const now = useNow(Boolean(gate.waiting_since || gate.timeout_at));
   const [reason, setReason] = useState("");
+  const [feedback, setFeedback] = useState("");
+  const [revising, setRevising] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const feedbackId = useId();
+  const used = gate.revisions || 0;
+  const max = revise?.max_revisions || 0;
+  const left = Math.max(0, max - used);
+  const feedbackBytes = new TextEncoder().encode(feedback.trim()).length;
+  const feedbackTooLong = feedbackBytes > maxGateFeedbackBytes;
 
-  async function decide(action) {
+  async function send(action, body) {
     setBusy(action);
     setError("");
     try {
-      const trimmed = reason.trim();
-      const options = trimmed ? { method: "POST", body: { reason: trimmed } } : { method: "POST" };
-      await api(`/api/v1/tickets/${encodeURIComponent(ticket.id)}/${action}`, options);
+      await api(`/api/v1/tickets/${encodeURIComponent(ticket.id)}/${action}`, body ? { method: "POST", body } : { method: "POST" });
       setReason("");
+      setFeedback("");
+      setRevising(false);
       await onDone?.();
     } catch (failure) {
       if (failure instanceof SignedOutError) {
@@ -638,12 +664,24 @@ function GatePanel({ ticket, details, canRun, onDone, onSignedOut }) {
     }
   }
 
+  function decide(action) {
+    const trimmed = reason.trim();
+    send(action, trimmed ? { reason: trimmed } : null);
+  }
+
+  function requestChanges() {
+    const trimmed = feedback.trim();
+    if (!trimmed || feedbackTooLong) return;
+    send("request-changes", { feedback: trimmed });
+  }
+
   const countdown = gate.timeout_at ? formatCountdown(gate.timeout_at, now) : "";
   return <section className="panel gate-panel" aria-labelledby="job-gate">
     <div className="gate-panel-head">
       <div className="gate-panel-title">
         <h2 id="job-gate" className="label"><CirclePause className="size-3.5" aria-hidden="true" />Gate</h2>
         {gate.step && <code className="gate-panel-step">{gate.step}</code>}
+        {revise && used > 0 && <span className="gate-panel-round" title="Request changes rounds used at this gate">Round {used} of {max}</span>}
       </div>
       {(gate.waiting_since || countdown) && <div className="gate-panel-timing">
         {gate.waiting_since && <span>Paused <time dateTime={gate.waiting_since}>{relativeTime(gate.waiting_since, now)}</time></span>}
@@ -651,8 +689,41 @@ function GatePanel({ ticket, details, canRun, onDone, onSignedOut }) {
       </div>}
     </div>
     {gate.message && <p className="prose gate-panel-message">{gate.message}</p>}
+    <GateRounds rounds={rounds} now={now} />
     {gate.details && <GateDetails raw={gate.details} view={details} />}
-    {canRun && <div className="gate-panel-controls">
+    {canRun && revising && <div className="gate-panel-controls gate-revise">
+      {error && <p className="form-error gate-panel-error" role="alert">{error}</p>}
+      <label className="gate-feedback-label" htmlFor={feedbackId}>What should change?</label>
+      <textarea
+        id={feedbackId}
+        className="field-control gate-feedback-input"
+        rows={3}
+        value={feedback}
+        onChange={event => setFeedback(event.target.value)}
+        onKeyDown={event => {
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); requestChanges(); }
+          if (event.key === "Escape" && !busy) { event.preventDefault(); setRevising(false); }
+        }}
+        placeholder="Item 2 is a harmless scan: note only. Item 3 is already tracked in #2238."
+        disabled={Boolean(busy)}
+        autoFocus
+        aria-describedby={`${feedbackId}-hint`}
+        aria-invalid={feedbackTooLong || undefined}
+      />
+      <p id={`${feedbackId}-hint`} className={`gate-feedback-hint${feedbackTooLong ? " gate-feedback-hint-error" : ""}`}>
+        {feedbackTooLong
+          ? `Too long: ${feedbackBytes} of ${maxGateFeedbackBytes} bytes.`
+          : <>Runs {(revise.rerun || [revise.step]).join(" → ")} again, then this gate reopens. {left} of {max} {max === 1 ? "round" : "rounds"} left.</>}
+      </p>
+      <div className="gate-panel-buttons">
+        <Button type="button" variant="ghost" size="sm" onClick={() => setRevising(false)} disabled={Boolean(busy)}>Cancel</Button>
+        <Button type="button" variant="default" size="sm" onClick={requestChanges} disabled={Boolean(busy) || !feedback.trim() || feedbackTooLong} aria-busy={busy === "request-changes" || undefined}>
+          {busy === "request-changes" ? <LoaderCircle className="size-3.5 state-working" aria-hidden="true" /> : <SendHorizontal className="size-3.5" aria-hidden="true" />}
+          {busy === "request-changes" ? "Sending" : "Send"}
+        </Button>
+      </div>
+    </div>}
+    {canRun && !revising && <div className="gate-panel-controls">
       {error && <p className="form-error gate-panel-error" role="alert">{error}</p>}
       <input
         type="text"
@@ -664,6 +735,16 @@ function GatePanel({ ticket, details, canRun, onDone, onSignedOut }) {
         disabled={Boolean(busy)}
       />
       <div className="gate-panel-buttons">
+        {revise && <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => { setError(""); setRevising(true); }}
+          disabled={Boolean(busy) || left === 0}
+          title={left === 0 ? `All ${max} Request changes rounds are used; approve or deny.` : `Send feedback; ${(revise.rerun || [revise.step]).join(" → ")} run again.`}
+        >
+          <MessageSquareText className="size-3.5" aria-hidden="true" />Request changes
+        </Button>}
         <Button type="button" variant="default" size="sm" onClick={() => decide("approve")} disabled={Boolean(busy)} aria-busy={busy === "approve" || undefined}>
           {busy === "approve" ? <LoaderCircle className="size-3.5 state-working" aria-hidden="true" /> : <Check className="size-3.5" aria-hidden="true" />}
           {busy === "approve" ? "Approving" : "Approve"}
@@ -796,7 +877,7 @@ function CopyJobID({ jobID }) {
 export function JobView({ detail, role = "admin", error = "", onRetry, retrying = false, onChange, onSignedOut }) {
   const canRun = role !== "viewer";
   const isAdmin = role === "admin";
-  const { ticket, entries = [], runs = [], figures = null, steps: presetSteps = [], waiting_for: waitingFor = [], waiting_for_labels: waitingForLabels = [], runs_on: detailRunsOn = [], parent_id: detailParentID = "", children = [], gate_details: gateDetails = null } = detail;
+  const { ticket, entries = [], runs = [], figures = null, steps: presetSteps = [], waiting_for: waitingFor = [], waiting_for_labels: waitingForLabels = [], runs_on: detailRunsOn = [], parent_id: detailParentID = "", children = [], gate_details: gateDetails = null, gate_revise: gateRevise = null, gate_rounds: gateRounds = [] } = detail;
   const parentID = ticket.parent_ticket_id || detailParentID || "";
   const runsOn = detailRunsOn.length ? detailRunsOn : (ticket.runs_on || []);
   const jobInputs = Object.entries(ticket.vars || {})
@@ -860,7 +941,7 @@ export function JobView({ detail, role = "admin", error = "", onRetry, retrying 
       <div><dt>Created</dt><dd><time dateTime={ticket.created_at}>{relativeTime(ticket.created_at)}</time></dd></div>
     </dl>
     {waitingWarning && <p className="page-warning" role="status">{waitingWarning}</p>}
-    {state === "waiting" && <GatePanel key={`${ticket.id}:${ticket.gate?.step || ""}`} ticket={ticket} details={gateDetails} canRun={canRun} onDone={onChange} onSignedOut={onSignedOut} />}
+    {state === "waiting" && <GatePanel key={`${ticket.id}:${ticket.gate?.step || ""}`} ticket={ticket} details={gateDetails} revise={gateRevise} rounds={gateRounds} canRun={canRun} onDone={onChange} onSignedOut={onSignedOut} />}
     {failure && <section className="panel job-failure" aria-labelledby="job-failure">
       <h2 id="job-failure" className="label"><CircleAlert className="size-3.5" aria-hidden="true" />Why it failed</h2>
       <p className="prose"><Linked text={failure} /></p>

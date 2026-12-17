@@ -174,6 +174,12 @@ func (s *Server) getTicket(w http.ResponseWriter, r *http.Request, _ string) {
 		if view := renderGateDetails(ticket.Gate.Details); view != nil {
 			detail["gate_details"] = view
 		}
+		if revise := gateReviseView(loaded, ticket); revise != nil {
+			detail["gate_revise"] = revise
+			if rounds := tickets.GateRounds(entries, ticket.Gate.Step, ticket.Gate.Revisions); len(rounds) > 0 {
+				detail["gate_rounds"] = rounds
+			}
+		}
 	}
 	if len(children) > 0 {
 		detail["children"] = children
@@ -646,6 +652,34 @@ func normalizeGateReason(reason string) string {
 	}
 	reason = strings.ReplaceAll(reason, "\x00", "")
 	return strings.TrimSpace(truncateUTF8(reason, maxGateReasonBytes))
+}
+
+// gateReviseView tells the job page whether the gate a ticket waits at offers
+// Request changes: the step it goes back to, the steps that run again, and
+// the rounds allowed. It is nil when the gate, as the factory defines it now,
+// has no revise.
+func gateReviseView(loaded *factory.Factory, ticket tickets.Ticket) map[string]any {
+	if loaded == nil || ticket.Gate == nil {
+		return nil
+	}
+	preset, ok := loaded.Preset(ticket.Agent)
+	if !ok {
+		return nil
+	}
+	gateIdx := presetStepIndex(preset, ticket.Gate.Step)
+	if gateIdx < 0 || preset.Steps[gateIdx].Gate == nil || preset.Steps[gateIdx].Gate.Revise == "" {
+		return nil
+	}
+	gate := preset.Steps[gateIdx].Gate
+	reviseIdx := presetStepIndex(preset, gate.Revise)
+	if reviseIdx < 0 || reviseIdx >= gateIdx {
+		return nil
+	}
+	rerun := make([]string, 0, gateIdx-reviseIdx)
+	for _, step := range preset.Steps[reviseIdx:gateIdx] {
+		rerun = append(rerun, step.Name)
+	}
+	return map[string]any{"step": gate.Revise, "max_revisions": gate.MaxRevisions, "rerun": rerun}
 }
 
 // gateRequest is the optional JSON body of a gate decision.
