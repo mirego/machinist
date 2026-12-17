@@ -776,7 +776,7 @@ func (s *Server) requestGateChanges(ctx context.Context, id, by, feedback string
 	if reviseIdx := presetStepIndex(preset, gate.Revise); reviseIdx < 0 || reviseIdx >= gateIdx {
 		return tickets.Ticket{}, fmt.Errorf("%w: gate %q revises step %q, which is no longer before it in pipeline %q; approve or deny it", errGateUnresumable, existing.Gate.Step, gate.Revise, existing.Agent)
 	}
-	ticket, err := s.store.RequestGateChanges(ctx, id, by, feedback, gate.Revise, gate.MaxRevisions)
+	ticket, err := s.store.RequestGateChanges(ctx, id, by, feedback, existing.Gate.Step, gate.Revise, gate.MaxRevisions)
 	if err != nil {
 		return tickets.Ticket{}, err
 	}

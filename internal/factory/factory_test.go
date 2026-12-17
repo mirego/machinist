@@ -1190,6 +1190,12 @@ steps:
     gate:
       revise: null
 `,
+			"presets/review-strict-plain.yaml": `extends: review-strict
+steps:
+  - name: approve
+    gate:
+      revise: null
+`,
 		}
 		loaded, err := Load(writeFiles(t, files))
 		if err != nil {
@@ -1203,6 +1209,10 @@ steps:
 		}
 		if gate := loaded.Presets["review-plain"].Steps[3].Gate; gate == nil || gate.Revise != "" || gate.MaxRevisions != 0 {
 			t.Fatalf("review-plain gate = %+v, want revise cleared", gate)
+		}
+		// Removing an inherited revise removes its inherited round limit too.
+		if gate := loaded.Presets["review-strict-plain"].Steps[3].Gate; gate == nil || gate.Revise != "" || gate.MaxRevisions != 0 {
+			t.Fatalf("review-strict-plain gate = %+v, want revise and its limit cleared", gate)
 		}
 	})
 
@@ -1253,13 +1263,13 @@ steps:
 			},
 			{
 				name:  "limit out of range",
-				steps: "  - name: a\n    run: true\n  - name: b\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: b\n      max_revisions: 21\n  - name: c\n    run: true\n",
-				want:  "gate max_revisions must be a whole number from 1 to 20",
+				steps: "  - name: a\n    run: true\n  - name: b\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: b\n      max_revisions: 11\n  - name: c\n    run: true\n",
+				want:  "gate max_revisions must be a whole number from 1 to 10",
 			},
 			{
 				name:  "limit not a number",
 				steps: "  - name: a\n    run: true\n  - name: b\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: b\n      max_revisions: many\n  - name: c\n    run: true\n",
-				want:  "gate max_revisions must be a whole number from 1 to 20",
+				want:  "gate max_revisions must be a whole number from 1 to 10",
 			},
 			{
 				name:  "revise not a string",

@@ -93,7 +93,8 @@ pattern with one declared step instead of a graph.
   when the pipeline has one (the same rule that lets a checkpoint resume a step).
 - No `gate` or `trigger` step may sit between `revise` and the gate: rerunning a trigger
   would start child jobs again, and a nested gate would make rounds ambiguous.
-- `max_revisions` is optional, `1` to `20`, default `5`. When it is reached the button is
+- `max_revisions` is optional, `1` to `10`, default `5` (ten rounds of at most `4 KiB`
+  stay within one `64 KiB` control file). When it is reached the button is
   disabled and the approver approves or denies.
 
 ### Requesting changes

@@ -1759,7 +1759,7 @@ func (s *Store) ApproveGate(ctx context.Context, ticketID, by, reason, nextStep 
 // sets the ticket working with the gate's checkpoint, so the next run resumes
 // at reviseStep with the workspace as it was at the gate. The gate's tracker
 // report is kept: issue trackers hear about the gate once, not every round.
-func (s *Store) RequestGateChanges(ctx context.Context, ticketID, by, feedback, reviseStep string, maxRevisions int) (Ticket, error) {
+func (s *Store) RequestGateChanges(ctx context.Context, ticketID, by, feedback, gateStep, reviseStep string, maxRevisions int) (Ticket, error) {
 	reviseStep = strings.TrimSpace(reviseStep)
 	if reviseStep == "" {
 		return Ticket{}, ErrInvalidResumeStep
@@ -1772,7 +1772,9 @@ func (s *Store) RequestGateChanges(ctx context.Context, ticketID, by, feedback, 
 		if err != nil {
 			return err
 		}
-		if ticket.State != StateWaiting || ticket.Gate == nil || ticket.Gate.Step == "" {
+		// gateStep is the gate the caller checked the factory for; a job that
+		// moved on to another gate since must not get that gate's revise step.
+		if ticket.State != StateWaiting || ticket.Gate == nil || ticket.Gate.Step == "" || ticket.Gate.Step != gateStep {
 			return ErrNotWaiting
 		}
 		if ticket.Gate.Revisions >= maxRevisions {
@@ -2105,6 +2107,15 @@ func (s *Store) reply(ctx context.Context, ticketID, by, kind string, comments [
 		// open one stays, so the new run keeps working on it.
 		if _, err = tx.ExecContext(ctx, `UPDATE tickets SET state=?,pr_state=NULL,pr_state_at=NULL,shipping=NULL,merge_gate_decision='',merge_gate_risk='',merge_gate_reason='',steward_retries=0,resume_from_step=?,resume_checkpoint_run=?,gate_step='',gate_message='',gate_details='',gate_waiting_since=NULL,gate_timeout_at=NULL,gate_decided_by='',gate_decided_at=NULL,gate_decision='',gate_reason='',remaining_timeout_ms=NULL,updated_at=? WHERE id=?`, StateWorking, fromStep, checkpointRunID, stamp(now), ticketID); err != nil {
 			return err
+		}
+		// Retrying a step of a Request changes round stays in that round: the
+		// gate keeps its round count when the job pauses there again, and the
+		// engine adds the same feedback to gate-feedback.json, not a new round.
+		if gate := ticket.Gate; fromStep != "" && gate != nil && gate.Decision == GateDecisionChangesRequested && gate.DecidedAt != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE tickets SET gate_decided_by=?,gate_decided_at=?,gate_decision=?,gate_reason=? WHERE id=?`,
+				gate.DecidedBy, stamp(*gate.DecidedAt), gate.Decision, gate.Reason, ticketID); err != nil {
+				return err
+			}
 		}
 		if ticket.MergedAt != nil || ticket.PRState == PRMerged || ticket.PRState == PRClosed {
 			previousPR := max(ticket.PreviousPRNumber, ticket.PRNumber)

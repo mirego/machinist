@@ -32,7 +32,9 @@ const (
 	// DefaultMaxRevisions and MaxMaxRevisions bound the Request changes rounds
 	// at a gate with revise.
 	DefaultMaxRevisions = 5
-	MaxMaxRevisions     = 20
+	// MaxMaxRevisions keeps every round of feedback (at most 4 KiB each)
+	// within one 64 KiB control file.
+	MaxMaxRevisions = 10
 	// ReservedInputRepo is the built-in repo variable, which presets cannot redeclare.
 	ReservedInputRepo = "repo"
 )
@@ -1353,6 +1355,10 @@ func resolvePresets(raw map[string]rawPreset) (map[string]Preset, error) {
 						if override.gate.hasRevise {
 							mergedGate.revise = override.gate.revise
 							mergedGate.hasRevise = true
+							if mergedGate.revise == "" && !override.gate.hasMaxRevisions {
+								// Removing revise removes its round limit too.
+								mergedGate.maxRevisions = 0
+							}
 						}
 						if override.gate.hasMaxRevisions {
 							mergedGate.maxRevisions = override.gate.maxRevisions

@@ -364,8 +364,8 @@ Gate fields and syntax rules:
   It must come before the gate, cannot be the first step, must come after `checkout` when the
   pipeline has one, and no `gate` or `trigger` step may sit between it and the gate (a rerun
   trigger would start its child jobs again). Set it to `null` to remove an inherited one.
-- `max_revisions` is optional: how many Request changes rounds the gate allows, `1` to `20`,
-  default `5`. It needs `revise`.
+- `max_revisions` is optional: how many Request changes rounds the gate allows, `1` to `10`,
+  default `5`. It needs `revise`; removing an inherited `revise` removes its limit too.
 
 Load-time placement rules (checked after `extends` expansion):
 
@@ -416,7 +416,7 @@ When an agent's work is almost right, the approver of a gate with `revise` can w
 change instead of approving or denying it. The job runs again from the `revise` step and pauses at
 the same gate with the new version, until the approver approves exactly what will be used next.
 
-1. **Ask:** Request changes from the job page, `POST /machinist/jobs/{id}/request-changes`, or MCP
+1. **Ask:** Request changes with `POST /machinist/jobs/{id}/request-changes` or MCP
    `request_changes`, with `{"feedback": "..."}`. It needs `run` scope, like approving. Feedback is
    required plain text, at most `4096` bytes; longer text is refused rather than cut. The request
    fails with `409` when the job is not waiting, the gate has no `revise`, the gate has used its
@@ -437,8 +437,12 @@ the same gate with the new version, until the approver approves exactly what wil
    }
    ```
 
-   The file is absent on the gate's first pass, which is how a step knows it is revising. It stays
-   in later checkpoints, so steps after the approval and retries see it too.
+   Before the first request the file is absent, or, in a pipeline with several gates, names
+   another `gate`: a step knows it is revising when the file's `gate` is its own gate. The file
+   stays in later checkpoints, so steps after the approval and a step retried within a round see
+   every round. Retrying a step of a round stays in that round. Runners from before this version
+   restore the file but do not save it at the next pause, so each round then shows only its own
+   feedback until they are upgraded.
 3. **Pause again:** The job pauses at the same gate, its `timeout` starting over. The job page shows
    the round. GitHub Issues and Linear are told about the gate once, not every round;
    `notify.webhook` fires on each pause, never with the feedback.
