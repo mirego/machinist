@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -645,5 +646,204 @@ steps:
 	stillWaiting, err = store.Ticket(t.Context(), tDeletedPreset.ID)
 	if err != nil || stillWaiting.State != tickets.StateWaiting {
 		t.Fatalf("ticket should stay waiting after missing-preset approve: %+v, err=%v", stillWaiting, err)
+	}
+}
+
+// revisableFactory is gatedFactory with Request changes back to spec, at most
+// two rounds.
+func revisableFactory() *factory.Factory {
+	loaded := gatedFactory()
+	preset := loaded.Presets["default"]
+	steps := append([]runner.Step(nil), preset.Steps...)
+	gate := *steps[2].Gate
+	gate.Revise = "spec"
+	gate.MaxRevisions = 2
+	steps[2].Gate = &gate
+	preset.Steps = steps
+	loaded.Presets["default"] = preset
+	return loaded
+}
+
+// pauseAgainAtGate assigns the job's next run and completes it at the gate,
+// carrying the control files the run started with, as a runner's gate
+// checkpoint does. It returns the run request the runner received.
+func pauseAgainAtGate(t *testing.T, f *fixture, ticketID string) *runner.RunRequest {
+	t.Helper()
+	if _, err := f.store.QueueRun(t.Context(), ticketID, protocol.StepsHarness); err != nil {
+		t.Fatal(err)
+	}
+	runReq, err := f.server.engine.Assign(t.Context(), "runner-1", []string{protocol.StepsHarness}, nil, false)
+	if err != nil || runReq == nil || runReq.TicketID != ticketID {
+		t.Fatalf("assign = %+v (want ticket %s), err = %v", runReq, ticketID, err)
+	}
+	controlFiles := map[string]string{}
+	if runReq.Checkpoint != nil {
+		maps.Copy(controlFiles, runReq.Checkpoint.ControlFiles)
+	}
+	completion := protocol.Completion{
+		State:    tickets.RunWaiting,
+		GateStep: "approve-spec",
+		Checkpoint: &protocol.Checkpoint{
+			FailedStep: "approve-spec", HeadSHA: "1111111", BaseRef: "origin/main", BaseSHA: "0000000",
+			Patch: []byte("spec-patch"), ControlFiles: controlFiles,
+		},
+		Stages: []protocol.StageResult{
+			{Name: "spec", Kind: "step", State: "succeeded"},
+			{Name: "approve-spec", Kind: "gate", State: protocol.StageWaiting},
+		},
+	}
+	if resp, body := f.call(t, http.MethodPost, "/api/v1/runs/"+runReq.RunID+"/complete", f.token, completion); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("complete waiting status = %d: %s", resp.StatusCode, body)
+	}
+	return runReq
+}
+
+func gateFeedbackOf(t *testing.T, runReq *runner.RunRequest) protocol.GateFeedback {
+	t.Helper()
+	if runReq.Checkpoint == nil {
+		t.Fatalf("run %s has no checkpoint", runReq.RunID)
+	}
+	var feedback protocol.GateFeedback
+	if err := json.Unmarshal([]byte(runReq.Checkpoint.ControlFiles[protocol.GateFeedbackFile]), &feedback); err != nil {
+		t.Fatalf("%s: %v in %v", protocol.GateFeedbackFile, err, runReq.Checkpoint.ControlFiles)
+	}
+	return feedback
+}
+
+func TestGateRequestChangesHTTP(t *testing.T) {
+	f := newFixture(t)
+	var auditBuf bytes.Buffer
+	f.server.auditLog = newAuditLogger(&auditBuf)
+	plainGates := gatedFactory()
+	f.server.factory = plainGates
+	f.server.engine.Factory = plainGates
+
+	feedbackBody := func(text string) map[string]string { return map[string]string{"feedback": text} }
+	working := f.run(t, "working-job")
+	for path, want := range map[string]int{
+		"/api/v1/tickets/" + working.ID + "/request-changes": http.StatusConflict,
+		"/machinist/jobs/" + working.ID + "/request-changes": http.StatusConflict,
+		"/api/v1/tickets/t_missing/request-changes":          http.StatusNotFound,
+	} {
+		if resp, body := f.call(t, http.MethodPost, path, f.token, feedbackBody("change it")); resp.StatusCode != want {
+			t.Fatalf("POST %s = %d: %s, want %d", path, resp.StatusCode, body, want)
+		}
+	}
+
+	// A gate without revise does not offer Request changes.
+	plain := pauseJobAtGate(t, f, "plain-gate", "spec")
+	resp, body := f.call(t, http.MethodPost, "/api/v1/tickets/"+plain.ID+"/request-changes", f.token, feedbackBody("change it"))
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "does not offer Request changes") {
+		t.Fatalf("request changes on a plain gate = %d: %s, want 409", resp.StatusCode, body)
+	}
+
+	revisable := revisableFactory()
+	f.server.factory = revisable
+	f.server.engine.Factory = revisable
+	waiting := pauseJobAtGate(t, f, "revisable-gate", "# Review")
+	path := "/api/v1/tickets/" + waiting.ID + "/request-changes"
+	for _, tc := range []struct {
+		name string
+		body any
+		want string
+	}{
+		{"no body", nil, "feedback is required"},
+		{"blank feedback", feedbackBody("   "), "feedback is required"},
+		{"too long", feedbackBody(strings.Repeat("a", maxGateFeedbackBytes+1)), "keep it under 4096"},
+	} {
+		resp, body := f.call(t, http.MethodPost, path, f.token, tc.body)
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), tc.want) {
+			t.Fatalf("%s = %d: %s, want 400 with %q", tc.name, resp.StatusCode, body, tc.want)
+		}
+	}
+	if got, _ := f.store.Ticket(t.Context(), waiting.ID); got.State != tickets.StateWaiting {
+		t.Fatalf("state after refused requests = %q, want waiting", got.State)
+	}
+
+	// Round 1 through /api/v1: the job goes back to spec with the gate's
+	// workspace, and the runner gets the feedback in gate-feedback.json.
+	resp, body = f.call(t, http.MethodPost, path, f.token, feedbackBody("  Item 2 is a harmless scan: note only.  "))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("round 1 = %d: %s", resp.StatusCode, body)
+	}
+	var revised tickets.Ticket
+	if err := json.Unmarshal(body, &revised); err != nil {
+		t.Fatal(err)
+	}
+	if revised.State != tickets.StateWorking || revised.Gate == nil || revised.Gate.Decision != tickets.GateDecisionChangesRequested || revised.Gate.Revisions != 1 || revised.Gate.Reason != "Item 2 is a harmless scan: note only." {
+		t.Fatalf("after round 1: %+v gate %+v", revised.State, revised.Gate)
+	}
+	first := pauseAgainAtGate(t, f, waiting.ID)
+	if first.ResumeFromStep != "spec" {
+		t.Fatalf("round 1 run resumes from %q, want spec", first.ResumeFromStep)
+	}
+	if feedback := gateFeedbackOf(t, first); feedback.Gate != "approve-spec" || len(feedback.Rounds) != 1 || feedback.Rounds[0].Round != 1 || feedback.Rounds[0].Feedback != "Item 2 is a harmless scan: note only." || feedback.Rounds[0].By == "" {
+		t.Fatalf("round 1 feedback = %+v", feedback)
+	}
+	if !strings.Contains(first.Prompt, `Requested changes at gate "approve-spec" (round 1): Item 2 is a harmless scan: note only.`) {
+		t.Fatalf("round 1 prompt lacks the request:\n%s", first.Prompt)
+	}
+
+	// Round 2 through the Run API keeps round 1 and adds the new one.
+	resp, body = f.call(t, http.MethodPost, "/machinist/jobs/"+waiting.ID+"/request-changes", f.token, feedbackBody("Item 3 is tracked in #2238."))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("round 2 = %d: %s", resp.StatusCode, body)
+	}
+	second := pauseAgainAtGate(t, f, waiting.ID)
+	if feedback := gateFeedbackOf(t, second); len(feedback.Rounds) != 2 || feedback.Rounds[0].Feedback != "Item 2 is a harmless scan: note only." || feedback.Rounds[1].Round != 2 || feedback.Rounds[1].Feedback != "Item 3 is tracked in #2238." {
+		t.Fatalf("round 2 feedback = %+v", feedback.Rounds)
+	}
+
+	// The gate allows two rounds: the third is refused and the job keeps waiting.
+	resp, body = f.call(t, http.MethodPost, path, f.token, feedbackBody("one more"))
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "used all its Request changes rounds") {
+		t.Fatalf("round 3 = %d: %s, want 409", resp.StatusCode, body)
+	}
+	if got, _ := f.store.Ticket(t.Context(), waiting.ID); got.State != tickets.StateWaiting || got.Gate == nil || got.Gate.Revisions != 2 {
+		t.Fatalf("after round 3: %+v", got.Gate)
+	}
+
+	// After approval, the next steps still see every round.
+	if resp, body := f.call(t, http.MethodPost, "/api/v1/tickets/"+waiting.ID+"/approve", f.token, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve = %d: %s", resp.StatusCode, body)
+	}
+	if _, err := f.store.QueueRun(t.Context(), waiting.ID, protocol.StepsHarness); err != nil {
+		t.Fatal(err)
+	}
+	approvedRun, err := f.server.engine.Assign(t.Context(), "runner-1", []string{protocol.StepsHarness}, nil, false)
+	if err != nil || approvedRun == nil {
+		t.Fatalf("assign after approval = %+v, %v", approvedRun, err)
+	}
+	if approvedRun.ResumeFromStep != "implement" || len(gateFeedbackOf(t, approvedRun).Rounds) != 2 {
+		t.Fatalf("approved run resumes from %q with %+v", approvedRun.ResumeFromStep, gateFeedbackOf(t, approvedRun))
+	}
+
+	records := parseAuditRecords(t, auditBuf.String())
+	if !hasAudit(records, "gate.changes_requested", waiting.ID, "") {
+		t.Fatalf("missing gate.changes_requested audit record in %+v", records)
+	}
+}
+
+func TestGateRequestChangesMCP(t *testing.T) {
+	f := newFixture(t)
+	revisable := revisableFactory()
+	f.server.factory = revisable
+	f.server.engine.Factory = revisable
+	readToken := f.newScopedToken(t, "mcp-reader", tickets.ScopeRead)
+	runToken := f.newScopedToken(t, "mcp-operator", tickets.ScopeRun)
+	waiting := pauseJobAtGate(t, f, "mcp-revise", "# Review")
+
+	if res := f.mcpTool(t, readToken, "request_changes", map[string]any{"id": waiting.ID, "feedback": "x"}); !res.IsError || !strings.Contains(res.Content[0].Text, `scope "run" is required`) {
+		t.Fatalf("read token = %+v, want scope error", res)
+	}
+	if res := f.mcpTool(t, runToken, "request_changes", map[string]any{"id": waiting.ID, "feedback": " "}); !res.IsError || !strings.Contains(res.Content[0].Text, "feedback is required") {
+		t.Fatalf("blank feedback = %+v, want an error", res)
+	}
+	if res := f.mcpTool(t, runToken, "request_changes", map[string]any{"id": "t_missing", "feedback": "x"}); !res.IsError || !strings.Contains(res.Content[0].Text, "not found") {
+		t.Fatalf("missing job = %+v, want not found", res)
+	}
+	detail := decodeMCPToolJSON[mcpJobDetail](t, f.mcpTool(t, runToken, "request_changes", map[string]any{"id": waiting.ID, "feedback": "Shorter summary."}))
+	if detail.Gate == nil || detail.Gate.Decision != tickets.GateDecisionChangesRequested || detail.Gate.Revisions != 1 {
+		t.Fatalf("request_changes result gate = %+v", detail.Gate)
 	}
 }

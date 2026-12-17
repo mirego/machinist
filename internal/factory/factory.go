@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,6 +29,12 @@ const (
 	MaxInputBytes = 1024
 	// MaxGateMessageBytes caps the UTF-8 byte length of a gate's message.
 	MaxGateMessageBytes = 1024
+	// DefaultMaxRevisions and MaxMaxRevisions bound the Request changes rounds
+	// at a gate with revise.
+	DefaultMaxRevisions = 5
+	// MaxMaxRevisions keeps every round of feedback (at most 4 KiB each)
+	// within one 64 KiB control file.
+	MaxMaxRevisions = 10
 	// ReservedInputRepo is the built-in repo variable, which presets cannot redeclare.
 	ReservedInputRepo = "repo"
 )
@@ -684,12 +691,16 @@ type rawPreset struct {
 }
 
 type rawGate struct {
-	message       string
-	hasMessage    bool
-	timeoutMillis int64
-	hasTimeout    bool
-	details       string
-	hasDetails    bool
+	message         string
+	hasMessage      bool
+	timeoutMillis   int64
+	hasTimeout      bool
+	details         string
+	hasDetails      bool
+	revise          string
+	hasRevise       bool
+	maxRevisions    int
+	hasMaxRevisions bool
 }
 
 type rawGateYAML struct {
@@ -700,6 +711,11 @@ type rawGateYAML struct {
 	hasTimeout bool
 	details    string
 	hasDetails bool
+	revise     string
+	hasRevise  bool
+	// maxRevisions is 0 when max_revisions is null.
+	maxRevisions    int
+	hasMaxRevisions bool
 }
 
 func (g *rawGateYAML) UnmarshalYAML(value *yaml.Node) error {
@@ -751,6 +767,32 @@ func (g *rawGateYAML) UnmarshalYAML(value *yaml.Node) error {
 					g.details = valNode.Value
 				}
 				g.hasDetails = true
+			case "revise":
+				if g.hasRevise {
+					return fmt.Errorf("line %d: duplicate gate key %q", keyNode.Line, keyNode.Value)
+				}
+				if valNode.Kind != yaml.ScalarNode || (valNode.Tag != "!!str" && valNode.Tag != "!!null") {
+					return fmt.Errorf("line %d: gate revise must be a step name", valNode.Line)
+				}
+				if valNode.Tag != "!!null" {
+					g.revise = valNode.Value
+				}
+				g.hasRevise = true
+			case "max_revisions":
+				if g.hasMaxRevisions {
+					return fmt.Errorf("line %d: duplicate gate key %q", keyNode.Line, keyNode.Value)
+				}
+				if valNode.Kind != yaml.ScalarNode || (valNode.Tag != "!!int" && valNode.Tag != "!!null") {
+					return fmt.Errorf("line %d: gate max_revisions must be a whole number from 1 to %d", valNode.Line, MaxMaxRevisions)
+				}
+				if valNode.Tag != "!!null" {
+					n, err := strconv.Atoi(valNode.Value)
+					if err != nil || n < 1 || n > MaxMaxRevisions {
+						return fmt.Errorf("line %d: gate max_revisions must be a whole number from 1 to %d", valNode.Line, MaxMaxRevisions)
+					}
+					g.maxRevisions = n
+				}
+				g.hasMaxRevisions = true
 			default:
 				return fmt.Errorf("unknown key gate.%s on line %d", keyNode.Value, keyNode.Line)
 			}
@@ -1120,12 +1162,16 @@ func buildRawPreset(name string, settings presetYAML, agents map[string]harness.
 				return rawPreset{}, err
 			}
 			gate = &rawGate{
-				message:       step.Gate.message,
-				hasMessage:    step.Gate.hasMessage,
-				timeoutMillis: gateTimeout.Milliseconds(),
-				hasTimeout:    step.Gate.hasTimeout,
-				details:       step.Gate.details,
-				hasDetails:    step.Gate.hasDetails,
+				message:         step.Gate.message,
+				hasMessage:      step.Gate.hasMessage,
+				timeoutMillis:   gateTimeout.Milliseconds(),
+				hasTimeout:      step.Gate.hasTimeout,
+				details:         step.Gate.details,
+				hasDetails:      step.Gate.hasDetails,
+				revise:          step.Gate.revise,
+				hasRevise:       step.Gate.hasRevise,
+				maxRevisions:    step.Gate.maxRevisions,
+				hasMaxRevisions: step.Gate.hasMaxRevisions,
 			}
 		} else if step.Trigger.set {
 			if step.Agent != "" || step.Run != "" {
@@ -1306,6 +1352,18 @@ func resolvePresets(raw map[string]rawPreset) (map[string]Preset, error) {
 							mergedGate.details = override.gate.details
 							mergedGate.hasDetails = true
 						}
+						if override.gate.hasRevise {
+							mergedGate.revise = override.gate.revise
+							mergedGate.hasRevise = true
+							if mergedGate.revise == "" && !override.gate.hasMaxRevisions {
+								// Removing revise removes its round limit too.
+								mergedGate.maxRevisions = 0
+							}
+						}
+						if override.gate.hasMaxRevisions {
+							mergedGate.maxRevisions = override.gate.maxRevisions
+							mergedGate.hasMaxRevisions = true
+						}
 						existing.gate = &mergedGate
 					} else {
 						copiedGate := *override.gate
@@ -1469,12 +1527,18 @@ func resolvePresets(raw map[string]rawPreset) (map[string]Preset, error) {
 				if checkoutIdx >= 0 && i <= checkoutIdx {
 					return nil, fmt.Errorf("%s: step %s: gate must appear after checkout", name, step.name)
 				}
+				revise, maxRevisions, err := gateRevise(done.steps, i, checkoutIdx, step.gate)
+				if err != nil {
+					return nil, fmt.Errorf("%s: step %s: %w", name, step.name, err)
+				}
 				steps[i] = runner.Step{
 					Name: step.name,
 					Gate: &runner.Gate{
 						Message:       msg,
 						TimeoutMillis: step.gate.timeoutMillis,
 						Details:       step.gate.details,
+						Revise:        revise,
+						MaxRevisions:  maxRevisions,
 					},
 				}
 				continue
@@ -1851,4 +1915,49 @@ func parseAutomation(name, body string) (Automation, error) {
 		Prompt:     strings.TrimSpace(prompt),
 		Cron:       cron,
 	}, nil
+}
+
+// gateRevise checks a gate's revise step and returns it with the effective
+// round limit. The job resumes at revise from the gate's checkpoint, so revise
+// must be a step a checkpoint can resume (not the first, and after checkout),
+// before the gate, with no gate or trigger in between: rerunning a trigger
+// would start its child jobs again.
+func gateRevise(steps []rawStep, gateIdx, checkoutIdx int, gate *rawGate) (string, int, error) {
+	revise := strings.TrimSpace(gate.revise)
+	if revise == "" {
+		if gate.maxRevisions != 0 {
+			return "", 0, fmt.Errorf("gate max_revisions needs revise, the step to run again when someone requests changes")
+		}
+		return "", 0, nil
+	}
+	reviseIdx := -1
+	for index, step := range steps {
+		if step.name == revise {
+			reviseIdx = index
+			break
+		}
+	}
+	switch {
+	case reviseIdx < 0:
+		return "", 0, fmt.Errorf("gate revise names step %q, which is not in this pipeline", revise)
+	case reviseIdx >= gateIdx:
+		return "", 0, fmt.Errorf("gate revise step %q must come before the gate", revise)
+	case reviseIdx == 0:
+		return "", 0, fmt.Errorf("gate revise step %q cannot be the first step: a job resumes after a step that ran", revise)
+	case checkoutIdx >= 0 && reviseIdx <= checkoutIdx:
+		return "", 0, fmt.Errorf("gate revise step %q must come after checkout", revise)
+	}
+	for _, between := range steps[reviseIdx:gateIdx] {
+		if between.gate != nil {
+			return "", 0, fmt.Errorf("gate revise step %q reaches back past gate %q; Request changes cannot rerun another gate", revise, between.name)
+		}
+		if between.trigger != nil {
+			return "", 0, fmt.Errorf("gate revise step %q reaches back past trigger %q, which would start its child jobs again", revise, between.name)
+		}
+	}
+	maxRevisions := gate.maxRevisions
+	if maxRevisions == 0 {
+		maxRevisions = DefaultMaxRevisions
+	}
+	return revise, maxRevisions, nil
 }

@@ -154,7 +154,7 @@ func TestMCPHandshakeAndProtocol(t *testing.T) {
 	for _, tool := range listResp.Result.Tools {
 		gotNames[tool.Name] = true
 	}
-	for _, want := range []string{"list_jobs", "list_automations", "run_job", "get_job", "get_job_output", "cancel_job", "approve_job", "deny_job", "rerun_job", "get_stats"} {
+	for _, want := range []string{"list_jobs", "list_automations", "run_job", "get_job", "get_job_output", "cancel_job", "approve_job", "deny_job", "request_changes", "rerun_job", "get_stats"} {
 		if !gotNames[want] {
 			t.Fatalf("tools/list missing %q: %+v", want, listResp.Result.Tools)
 		}

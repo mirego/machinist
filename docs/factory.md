@@ -336,6 +336,18 @@ Full mapping form:
     details: smoke-test.md
 ```
 
+A gate can also let the approver send the job back for another pass, with feedback, instead of
+approving or denying it (see [Request changes](#request-changes)):
+
+```yaml
+- name: approve
+  gate:
+    message: Daily review ready.
+    details: review.md
+    revise: qualify
+    max_revisions: 3
+```
+
 Gate fields and syntax rules:
 
 - `gate` is mutually exclusive with `run`, `agent`, and `trigger`. Gate steps cannot set
@@ -348,6 +360,12 @@ Gate fields and syntax rules:
   `^[A-Za-z0-9][A-Za-z0-9_.-]*$` (no `/`, no `..`, no symlinks), read as a regular file up to
   `64 KiB`. If the file was not written, `details` is empty; if it is non-regular or over
   `64 KiB`, the run fails. The job page renders the file as GitHub Flavored Markdown (see below).
+- `revise` is optional: the name of an earlier step to run again when someone requests changes.
+  It must come before the gate, cannot be the first step, must come after `checkout` when the
+  pipeline has one, and no `gate` or `trigger` step may sit between it and the gate (a rerun
+  trigger would start its child jobs again). Set it to `null` to remove an inherited one.
+- `max_revisions` is optional: how many Request changes rounds the gate allows, `1` to `10`,
+  default `5`. It needs `revise`; removing an inherited `revise` removes its limit too.
 
 Load-time placement rules (checked after `extends` expansion):
 
@@ -382,12 +400,55 @@ How pause and resume work:
    the checkpoint against the exact pinned commit SHA so upstream pushes to `main` never swap the
    approved code, and continues from the next step. A job's overall timeout counts **running time
    only** — time spent waiting does not consume the timeout budget.
-4. **Deny, timeout, or cancel:** Denying (with an optional reason), cancelling, or passing
+4. **Request changes:** On a gate with `revise`, a person can send feedback instead (see
+   [Request changes](#request-changes)). The job goes back to the `revise` step and pauses at the
+   same gate again with a new version.
+5. **Deny, timeout, or cancel:** Denying (with an optional reason), cancelling, or passing
    `gate.timeout` (swept automatically by the control plane) transitions the job from `waiting` to
    `cancelled` and queues no further runs.
-5. **Automations and gates:** A job started by an automation can pause at a gate **only** when the
+6. **Automations and gates:** A job started by an automation can pause at a gate **only** when the
    gate declares a `timeout:` (so a scheduled job cannot block its schedule indefinitely). If an
    automated job reaches a gate with no `timeout:`, the control plane fails the job immediately.
+
+#### Request changes
+
+When an agent's work is almost right, the approver of a gate with `revise` can write what should
+change instead of approving or denying it. The job runs again from the `revise` step and pauses at
+the same gate with the new version, until the approver approves exactly what will be used next.
+
+1. **Ask:** Request changes with `POST /machinist/jobs/{id}/request-changes` or MCP
+   `request_changes`, with `{"feedback": "..."}`. It needs `run` scope, like approving. Feedback is
+   required plain text, at most `4096` bytes; longer text is refused rather than cut. The request
+   fails with `409` when the job is not waiting, the gate has no `revise`, the gate has used its
+   `max_revisions` rounds, or a reload removed the gate or its `revise` step.
+2. **Rerun:** The job resumes at the `revise` step from the checkpoint saved at the gate, so the
+   workspace is as it was at the gate and earlier steps do not run again. The `revise` step and the
+   steps after it see the feedback two ways: every round, oldest first, in
+   `$MACHINIST_DIR/gate-feedback.json`, and each request in the job log in `prompt.md`
+   (`Requested changes at gate "approve" (round 1): ...`).
+
+   ```json
+   {
+     "version": 1,
+     "gate": "approve",
+     "rounds": [
+       { "round": 1, "by": "alice", "at": "2026-12-16T13:05:00Z", "feedback": "Item 2 is a harmless scan: note only." }
+     ]
+   }
+   ```
+
+   Before the first request the file is absent, or, in a pipeline with several gates, names
+   another `gate`: a step knows it is revising when the file's `gate` is its own gate. The file
+   stays in later checkpoints, so steps after the approval and a step retried within a round see
+   every round. Retrying a step of a round stays in that round. Runners from before this version
+   restore the file but do not save it at the next pause, so each round then shows only its own
+   feedback until they are upgraded.
+3. **Pause again:** The job pauses at the same gate, its `timeout` starting over. The job page shows
+   the round. GitHub Issues and Linear are told about the gate once, not every round;
+   `notify.webhook` fires on each pause, never with the feedback.
+
+The job's own `timeout` counts running time across every round, so a pipeline that expects
+revisions sets it high enough to cover them.
 
 ### Triggers and `on_merge`
 

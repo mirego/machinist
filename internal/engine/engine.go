@@ -2,7 +2,9 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -550,6 +552,7 @@ func (e *Engine) Assign(ctx context.Context, runnerName string, harnesses, label
 				return tickets.Transition{State: tickets.StateFailed, Message: message}
 			})
 		}
+		checkpoint = withGateFeedback(checkpoint, claim.Ticket.Gate, revisedGate(steps, claim.Run.ResumeFromStep))
 	}
 	var inputs map[string]string
 	if len(claim.Ticket.Vars) > 0 {
@@ -1396,4 +1399,75 @@ func HasAll(have, want []string) bool {
 		}
 	}
 	return true
+}
+
+// revisedGate is the gate a run resuming at step belongs to when Request
+// changes sent it back there: the first gate after step. The factory forbids
+// a gate between a revise step and its gate, so it is the only candidate.
+func revisedGate(steps []runner.Step, step string) string {
+	for index, candidate := range steps {
+		if candidate.Name != step {
+			continue
+		}
+		for _, later := range steps[index:] {
+			if later.Gate != nil {
+				return later.Name
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+// withGateFeedback returns the checkpoint a run sent back by Request changes
+// to gateName resumes from, with the current round in
+// protocol.GateFeedbackFile. The runner restores checkpoint control files into
+// $MACHINIST_DIR, so steps find every round there without any runner change.
+// Earlier rounds come from the file the checkpoint already carries, and a
+// round already there (a retried claim, or a step retried within the round)
+// is not added twice. Any other run gets the checkpoint unchanged.
+func withGateFeedback(checkpoint *protocol.Checkpoint, gate *tickets.Gate, gateName string) *protocol.Checkpoint {
+	if checkpoint == nil || gate == nil || gateName == "" || gate.Decision != tickets.GateDecisionChangesRequested || gate.Revisions < 1 {
+		return checkpoint
+	}
+	round := protocol.GateFeedbackRound{Round: gate.Revisions, By: gate.DecidedBy, Feedback: gate.Reason}
+	if gate.DecidedAt != nil {
+		round.At = gate.DecidedAt.UTC()
+	}
+	feedback := protocol.GateFeedback{Version: 1, Gate: gateName}
+	var earlier protocol.GateFeedback
+	if raw, ok := checkpoint.ControlFiles[protocol.GateFeedbackFile]; ok && json.Unmarshal([]byte(raw), &earlier) == nil && earlier.Gate == gateName {
+		for _, kept := range earlier.Rounds {
+			if kept.Round != round.Round || !kept.At.Equal(round.At) {
+				feedback.Rounds = append(feedback.Rounds, kept)
+			}
+		}
+	}
+	feedback.Rounds = append(feedback.Rounds, round)
+	body := encodeGateFeedback(feedback)
+	// The runner keeps a control file only up to protocol.MaxControlFileBytes.
+	// The factory's round and size limits keep every round within it; should a
+	// file still grow past it, the oldest rounds go first so the newest arrives.
+	for len(body) > protocol.MaxControlFileBytes && len(feedback.Rounds) > 1 {
+		feedback.Rounds = feedback.Rounds[1:]
+		body = encodeGateFeedback(feedback)
+	}
+	copied := *checkpoint
+	copied.ControlFiles = maps.Clone(checkpoint.ControlFiles)
+	if copied.ControlFiles == nil {
+		copied.ControlFiles = map[string]string{}
+	}
+	copied.ControlFiles[protocol.GateFeedbackFile] = body
+	return &copied
+}
+
+// encodeGateFeedback writes the file as people and agents read it: indented,
+// with <, > and & left as they were typed.
+func encodeGateFeedback(feedback protocol.GateFeedback) string {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	_ = encoder.Encode(feedback) // Only strings, ints and times: encoding cannot fail.
+	return buf.String()
 }

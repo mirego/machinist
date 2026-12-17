@@ -44,6 +44,7 @@ curl -sS -X POST "$MACHINIST_URL/mcp" \
 | `get_job_output` | `read` | Read decoded run output, optionally filtered by `step` or tailed incrementally with `after` |
 | `approve_job` | `run` | Approve a job paused at an approval gate (`id`, optional `reason`) so it resumes from the next step |
 | `deny_job` | `run` | Deny a job paused at an approval gate (`id`, optional `reason`), cancelling the job |
+| `request_changes` | `run` | Send a job paused at a gate with `revise` back to that step (`id`, required `feedback`), so it pauses at the gate again with a new version |
 | `cancel_job` | `run` | Cancel an active (`queued`, `running`, or `waiting`) job; its pull request stays open |
 | `rerun_job` | `run` | Start a new attempt for an ended job (`job_id`) |
 | `get_stats` | `read` | Get Dashboard throughput, PR merge rate, cycle time and spend metrics (optional `days`, `repo`) |

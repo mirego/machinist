@@ -293,6 +293,21 @@ func (s *Server) approveJob(w http.ResponseWriter, r *http.Request, tokenName st
 	s.writeJob(w, r, http.StatusOK, ticket)
 }
 
+func (s *Server) requestChangesJob(w http.ResponseWriter, r *http.Request, tokenName string) {
+	feedback, ok := decodeGateFeedback(w, r)
+	if !ok {
+		return
+	}
+	ticket, err := s.requestGateChanges(r.Context(), r.PathValue("id"), tokenName, feedback)
+	if err != nil {
+		writeTicketError(w, err)
+		return
+	}
+	actorID, actorName := s.actorInfo(r, tokenName)
+	s.audit(r, "gate.changes_requested", actorID, actorName, ticket.ID, "succeeded")
+	s.writeJob(w, r, http.StatusOK, ticket)
+}
+
 func (s *Server) denyJob(w http.ResponseWriter, r *http.Request, tokenName string) {
 	reason, ok := decodeGateReason(w, r)
 	if !ok {

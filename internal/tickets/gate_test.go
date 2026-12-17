@@ -727,3 +727,132 @@ func TestCompleteRunRemainingTimeoutOnReturnToWorking(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestGateChangesLoopsBackAndCountsRounds(t *testing.T) {
+	store := openStore(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return now })
+	gate := Gate{Step: "approve", Message: "Review ready."}
+	job := createTicket(t, store, "api:revise")
+	if _, err := store.RequestGateChanges(ctx, job.ID, "alice", "fix 2", "approve", "qualify", 5); !errors.Is(err, ErrNotWaiting) {
+		t.Fatalf("RequestGateChanges while working = %v, want ErrNotWaiting", err)
+	}
+	_, gateRun := pauseAtGate(t, store, job, gate, nil, true)
+	if err := store.MarkReported(ctx, job.ID, ReportGate); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RequestGateChanges(ctx, job.ID, "alice", "fix 2", "approve", "  ", 5); !errors.Is(err, ErrInvalidResumeStep) {
+		t.Fatalf("RequestGateChanges with no revise step = %v, want ErrInvalidResumeStep", err)
+	}
+
+	now = now.Add(time.Minute)
+	revised, err := store.RequestGateChanges(ctx, job.ID, "alice", "  Item 2 is a scan: note only.  ", "approve", "qualify", 2)
+	if err != nil {
+		t.Fatalf("RequestGateChanges: %v", err)
+	}
+	if revised.State != StateWorking || revised.Gate == nil || revised.Gate.Step != "" || revised.Gate.WaitingSince != nil {
+		t.Fatalf("after request: %+v gate %+v, want working with the wait cleared", revised.State, revised.Gate)
+	}
+	if revised.Gate.Decision != GateDecisionChangesRequested || revised.Gate.DecidedBy != "alice" || revised.Gate.Reason != "Item 2 is a scan: note only." || revised.Gate.Revisions != 1 {
+		t.Fatalf("decision = %+v", revised.Gate)
+	}
+	entries, err := store.Entries(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := entries[len(entries)-1]; last.Kind != EntryComment || last.Author != "alice" || last.Body != `Requested changes at gate "approve" (round 1): Item 2 is a scan: note only.` {
+		t.Fatalf("last entry = %+v", last)
+	}
+	if turns, err := store.TurnsSinceHuman(ctx, job.ID); err != nil || turns != 0 {
+		t.Fatalf("TurnsSinceHuman = (%d, %v), want 0", turns, err)
+	}
+	var reports int
+	if err := store.q().QueryRowContext(ctx, `SELECT COUNT(*) FROM tracker_reports WHERE ticket_id=? AND kind=?`, job.ID, ReportGate).Scan(&reports); err != nil || reports != 1 {
+		t.Fatalf("gate tracker reports = (%d, %v), want the report kept", reports, err)
+	}
+
+	// The next run resumes at the revise step from the gate's checkpoint, and
+	// pausing at the gate again keeps the round count.
+	next, err := store.QueueRun(ctx, job.ID, protocol.StepsHarness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.ResumeFromStep != "qualify" || next.CheckpointRunID != gateRun.ID {
+		t.Fatalf("next run = %+v, want resume qualify from %s", next, gateRun.ID)
+	}
+	if _, err := store.Cancel(ctx, job.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	job = createTicket(t, store, "api:revise-rounds")
+	pauseAtGate(t, store, job, gate, nil, true)
+	for round := 1; round <= 2; round++ {
+		if _, err := store.RequestGateChanges(ctx, job.ID, "alice", fmt.Sprintf("round %d", round), "approve", "qualify", 2); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		waiting, _ := pauseAtGate(t, store, job, gate, nil, true)
+		if waiting.Gate == nil || waiting.Gate.Revisions != round || waiting.Gate.Decision != "" {
+			t.Fatalf("paused again after round %d: %+v, want %d rounds kept", round, waiting.Gate, round)
+		}
+	}
+	if _, err := store.RequestGateChanges(ctx, job.ID, "alice", "one more", "approve", "qualify", 2); !errors.Is(err, ErrRevisionLimit) {
+		t.Fatalf("third round with a limit of 2 = %v, want ErrRevisionLimit", err)
+	}
+	if got := reload(t, store, job.ID); got.State != StateWaiting {
+		t.Fatalf("state after a refused round = %q, want waiting", got.State)
+	}
+
+	// Passing the gate and reaching another one starts the rounds at zero.
+	if _, err := store.ApproveGate(ctx, job.ID, "alice", "", "post"); err != nil {
+		t.Fatal(err)
+	}
+	later, _ := pauseAtGate(t, store, job, Gate{Step: "publish", Message: "Publish?"}, nil, true)
+	if later.Gate == nil || later.Gate.Revisions != 0 {
+		t.Fatalf("next gate = %+v, want rounds reset", later.Gate)
+	}
+}
+
+func TestRetryFromAStepStaysInTheRevisionRound(t *testing.T) {
+	store := openStore(t)
+	ctx := t.Context()
+	gate := Gate{Step: "approve", Message: "Review ready."}
+	job := createTicket(t, store, "api:revise-retry")
+	pauseAtGate(t, store, job, gate, nil, true)
+	if _, err := store.RequestGateChanges(ctx, job.ID, "alice", "round one", "approve", "qualify", 3); err != nil {
+		t.Fatal(err)
+	}
+	pauseAtGate(t, store, job, gate, nil, true)
+	revised, err := store.RequestGateChanges(ctx, job.ID, "alice", "round two", "approve", "qualify", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Round two's run fails at render, with a checkpoint, and is retried.
+	run, err := store.QueueRun(ctx, job.ID, protocol.StepsHarness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimRun(ctx, "runner-1", []string{protocol.StepsHarness}, store.now().Add(time.Hour), func(cand Ticket) bool { return cand.ID == job.ID }); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.CompleteRun(ctx, RunCompletion{RunID: run.ID, Status: RunFailed, Checkpoint: &protocol.Checkpoint{FailedStep: "render", HeadSHA: "deadbeef", BaseRef: "origin/main"}}, completeTo(StateFailed)); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := store.RerunFromStep(ctx, job.ID, "alice", "render")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.Gate == nil || retried.Gate.Decision != GateDecisionChangesRequested || retried.Gate.Revisions != 2 || retried.Gate.Reason != "round two" || !retried.Gate.DecidedAt.Equal(*revised.Gate.DecidedAt) {
+		t.Fatalf("after the retry: %+v, want round two kept", retried.Gate)
+	}
+	again, _ := pauseAtGate(t, store, job, gate, nil, true)
+	if again.Gate == nil || again.Gate.Revisions != 2 {
+		t.Fatalf("paused again: %+v, want 2 rounds used", again.Gate)
+	}
+
+	// A different gate in the meantime is refused, not revised with this one's step.
+	if _, err := store.RequestGateChanges(ctx, job.ID, "alice", "x", "publish", "qualify", 3); !errors.Is(err, ErrNotWaiting) {
+		t.Fatalf("request for another gate = %v, want ErrNotWaiting", err)
+	}
+}

@@ -1,6 +1,9 @@
 package protocol
 
-import "regexp"
+import (
+	"regexp"
+	"time"
+)
 
 var validControlFileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
@@ -93,6 +96,26 @@ var CheckpointControlFiles = []string{
 	"first-review.json",
 	"assumptions.md",
 	"merge-gate.json",
+	GateFeedbackFile,
+}
+
+// GateFeedbackFile is where steps rerun by Request changes at a gate find
+// every round of feedback, oldest first. It is absent on a gate's first pass.
+const GateFeedbackFile = "gate-feedback.json"
+
+// GateFeedback is the content of GateFeedbackFile.
+type GateFeedback struct {
+	Version int                 `json:"version"`
+	Gate    string              `json:"gate"`
+	Rounds  []GateFeedbackRound `json:"rounds"`
+}
+
+// GateFeedbackRound is one Request changes at a gate.
+type GateFeedbackRound struct {
+	Round    int       `json:"round"`
+	By       string    `json:"by"`
+	At       time.Time `json:"at"`
+	Feedback string    `json:"feedback"`
 }
 
 // Checkpoint is the workspace state saved when a step after checkout fails or

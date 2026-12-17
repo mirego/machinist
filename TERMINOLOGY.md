@@ -37,6 +37,9 @@ the job, the job keeps its ID and gets a new run.
 
 - **Approval gate** pauses a job between steps for a person to approve or deny it.
   Approval queues a new run that continues after the gate.
+- **Request changes** sends a job waiting at a gate back to the gate's `revise` step with a
+  person's feedback; the job pauses at the same gate again with a new version. Each request
+  and the run that follows is a **revision round**.
 - **Review** evaluates a change and can request revisions. A review verdict and a merge
   decision answer different questions.
 - **Merge gate** assesses the pull request against the team's merge policy. A low-risk

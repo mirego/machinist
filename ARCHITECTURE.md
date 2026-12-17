@@ -36,7 +36,8 @@ A job page shows each step's state (including `waiting` on a gate and `Held` on 
 waiting for a person), a **Gate** panel with the gate's message, its details (Markdown the
 control plane renders server-side with goldmark: raw HTML omitted, only `http`/`https`/`mailto`
 links, images shown as links, folded at `##` headings, with a **Source** view of the text), and
-**Approve** / **Deny** controls that stay in view while the details scroll (for `admin`/`member` roles), parent and direct child job links,
+**Approve** / **Deny** controls that stay in view while the details scroll (for `admin`/`member` roles),
+plus **Request changes** on a gate with `revise`, parent and direct child job links,
 any merge-gate verdict, and live output for every run. **Run again** adds an entry to the job and
 queues a new run on the same branch (and failed runs with a saved checkpoint can resume from a
 specific step). The **New job** form renders fields for any declared pipeline inputs and sends
@@ -78,17 +79,21 @@ after `checkout` or pauses at a `gate:` step) a **workspace checkpoint** in `run
 files).
 
 **Human approval gates (`gate:` steps):** When a runner reaches a `gate:` step, it reads any
-configured `details` file (up to `64 KiB`), captures a checkpoint (failing closed if over `4 MiB`
-or if git snapshotting fails), reports `RunWaiting` to the control plane, frees its runner slot,
-and deletes the workspace. The control plane stores the checkpoint and gate metadata, subtracts
-elapsed execution time from the job's running-time timeout budget (`remaining_timeout_ms`), and
-moves the ticket to `waiting` (or fails it immediately if the job came from an automation and the
-gate has no `timeout:`). Approving (via web UI, Run API, or MCP with `run` scope) atomically
-moves the ticket back to `working` with `resume_from_step` set to the step after the gate and
-queues a run on any online runner matching `runs_on` and harnesses; that runner checks out the
-repo, restores the checkpoint against the pinned `BaseSHA`, and continues. Denying, cancelling,
-or passing `gate_timeout_at` (swept in `Engine.Tick` under `leader_leases`) transitions `waiting`
-to `cancelled`.
+configured `details` file (up to `64 KiB`), captures a checkpoint (failing closed if over
+`4 MiB` or if git snapshotting fails), reports `RunWaiting` to the control plane, frees its runner
+slot, and deletes the workspace. The control plane stores the checkpoint and gate metadata,
+subtracts elapsed execution time from the job's running-time timeout budget
+(`remaining_timeout_ms`), and moves the ticket to `waiting` (or fails it immediately if the job
+came from an automation and the gate has no `timeout:`). Approving (via web UI, Run API, or MCP
+with `run` scope) atomically moves the ticket back to `working` with `resume_from_step` set to
+the step after the gate and queues a run on any online runner matching `runs_on` and harnesses;
+that runner checks out the repo, restores the checkpoint against the pinned `BaseSHA`, and
+continues. **Request changes** on a gate with `revise` does the same in one transaction, but
+sets `resume_from_step` to the `revise` step and counts the round in `gate_revisions`; when
+building that run, the engine adds the feedback to the checkpoint's `gate-feedback.json` (a
+checkpoint control file), and the job pauses at the gate again. Denying, cancelling, or passing
+`gate_timeout_at` (swept in `Engine.Tick` under `leader_leases`) transitions `waiting` to
+`cancelled`.
 
 **Linked job triggers (`trigger:` steps and `on_merge:`):** A `trigger:` step runs inside the
 runner without calling back to the control plane (preserving sandbox isolation on Docker and
@@ -128,7 +133,7 @@ needs a person, or fails. See [Factory files](docs/factory.md#pipelines).
 | Internal state | Meaning |
 | --- | --- |
 | `working` | A run is queued or running |
-| `waiting` | Paused at a human approval gate with a saved checkpoint; runner slot is free until approved, denied, cancelled, or timed out |
+| `waiting` | Paused at a human approval gate with a saved checkpoint; runner slot is free until approved, denied, cancelled, or timed out, or sent back by Request changes |
 | `pr_ready` | A pull request is open and no run is active |
 | `done` | Finished with no open pull request |
 | `failed` | A step failed, a gate checkpoint could not be saved, an automation hit a gate without a timeout, the pipeline is gone, or the runner was lost three times |
