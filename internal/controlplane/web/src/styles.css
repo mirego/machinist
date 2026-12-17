@@ -328,6 +328,9 @@ a.source:hover span { text-decoration: underline; }
 .gate-feedback-input { min-height: 72px; max-height: 40vh; resize: vertical; font-size: 13px; line-height: 1.5; }
 .gate-feedback-hint { margin: 0; color: var(--muted-foreground); font-size: 12px; line-height: 18px; }
 .gate-feedback-hint-error { color: var(--danger); }
+.gate-request-exhausted { cursor: not-allowed; opacity: .5; }
+/* With the keyboard open, the field must leave room for Send. */
+@media (max-width: 767px) { .gate-feedback-input { min-height: 56px; max-height: 22vh; } }
 .gate-rounds { border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--background); padding: 6px 12px; }
 .gate-rounds > summary { display: flex; align-items: center; gap: 6px; padding: 2px 0; color: var(--muted-foreground); font-size: 12.5px; font-weight: 500; cursor: pointer; list-style: none; }
 .gate-rounds > summary::-webkit-details-marker { display: none; }

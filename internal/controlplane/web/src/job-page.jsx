@@ -638,11 +638,26 @@ function GatePanel({ ticket, details, revise = null, rounds = [], canRun, onDone
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const feedbackId = useId();
+  const requestButton = useRef(null);
+  const refocus = useRef(false);
   const used = gate.revisions || 0;
   const max = revise?.max_revisions || 0;
   const left = Math.max(0, max - used);
   const feedbackBytes = new TextEncoder().encode(feedback.trim()).length;
   const feedbackTooLong = feedbackBytes > maxGateFeedbackBytes;
+  // Closing the field brings the keyboard back to the button that opened it.
+  useEffect(() => {
+    if (!revising && refocus.current) {
+      refocus.current = false;
+      requestButton.current?.focus();
+    }
+  }, [revising]);
+
+  function closeComposer() {
+    setError("");
+    refocus.current = true;
+    setRevising(false);
+  }
 
   async function send(action, body) {
     setBusy(action);
@@ -702,7 +717,7 @@ function GatePanel({ ticket, details, revise = null, rounds = [], canRun, onDone
         onChange={event => setFeedback(event.target.value)}
         onKeyDown={event => {
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); requestChanges(); }
-          if (event.key === "Escape" && !busy) { event.preventDefault(); setRevising(false); }
+          if (event.key === "Escape" && !busy) { event.preventDefault(); closeComposer(); }
         }}
         placeholder="Item 2 is a harmless scan: note only. Item 3 is already tracked in #2238."
         disabled={Boolean(busy)}
@@ -710,13 +725,13 @@ function GatePanel({ ticket, details, revise = null, rounds = [], canRun, onDone
         aria-describedby={`${feedbackId}-hint`}
         aria-invalid={feedbackTooLong || undefined}
       />
-      <p id={`${feedbackId}-hint`} className={`gate-feedback-hint${feedbackTooLong ? " gate-feedback-hint-error" : ""}`}>
+      <p id={`${feedbackId}-hint`} className={`gate-feedback-hint${feedbackTooLong ? " gate-feedback-hint-error" : ""}`} aria-live="polite">
         {feedbackTooLong
           ? `Too long: ${feedbackBytes} of ${maxGateFeedbackBytes} bytes.`
           : <>Runs {(revise.rerun || [revise.step]).join(" → ")} again, then this gate reopens. {left} of {max} {max === 1 ? "round" : "rounds"} left.</>}
       </p>
       <div className="gate-panel-buttons">
-        <Button type="button" variant="ghost" size="sm" onClick={() => setRevising(false)} disabled={Boolean(busy)}>Cancel</Button>
+        <Button type="button" variant="ghost" size="sm" onClick={closeComposer} disabled={Boolean(busy)}>Cancel</Button>
         <Button type="button" variant="default" size="sm" onClick={requestChanges} disabled={Boolean(busy) || !feedback.trim() || feedbackTooLong} aria-busy={busy === "request-changes" || undefined}>
           {busy === "request-changes" ? <LoaderCircle className="size-3.5 state-working" aria-hidden="true" /> : <SendHorizontal className="size-3.5" aria-hidden="true" />}
           {busy === "request-changes" ? "Sending" : "Send"}
@@ -736,15 +751,20 @@ function GatePanel({ ticket, details, revise = null, rounds = [], canRun, onDone
       />
       <div className="gate-panel-buttons">
         {revise && <Button
+          ref={requestButton}
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => { setError(""); setRevising(true); }}
-          disabled={Boolean(busy) || left === 0}
+          className={left === 0 ? "gate-request-exhausted" : undefined}
+          onClick={() => { if (left === 0) return; setError(""); setRevising(true); }}
+          disabled={Boolean(busy)}
+          aria-disabled={left === 0 || undefined}
+          aria-describedby={left === 0 ? `${feedbackId}-exhausted` : undefined}
           title={left === 0 ? `All ${max} Request changes rounds are used; approve or deny.` : `Send feedback; ${(revise.rerun || [revise.step]).join(" → ")} run again.`}
         >
           <MessageSquareText className="size-3.5" aria-hidden="true" />Request changes
         </Button>}
+        {revise && left === 0 && <span id={`${feedbackId}-exhausted`} className="sr-only">All {max} Request changes rounds are used; approve or deny.</span>}
         <Button type="button" variant="default" size="sm" onClick={() => decide("approve")} disabled={Boolean(busy)} aria-busy={busy === "approve" || undefined}>
           {busy === "approve" ? <LoaderCircle className="size-3.5 state-working" aria-hidden="true" /> : <Check className="size-3.5" aria-hidden="true" />}
           {busy === "approve" ? "Approving" : "Approve"}

@@ -176,9 +176,10 @@ func (s *Server) getTicket(w http.ResponseWriter, r *http.Request, _ string) {
 		}
 		if revise := gateReviseView(loaded, ticket); revise != nil {
 			detail["gate_revise"] = revise
-			if rounds := tickets.GateRounds(entries, ticket.Gate.Step, ticket.Gate.Revisions); len(rounds) > 0 {
-				detail["gate_rounds"] = rounds
-			}
+		}
+		// Earlier rounds stay visible even if a reload took revise away.
+		if rounds := tickets.GateRounds(entries, ticket.Gate.Step, ticket.Gate.Revisions); len(rounds) > 0 {
+			detail["gate_rounds"] = rounds
 		}
 	}
 	if len(children) > 0 {

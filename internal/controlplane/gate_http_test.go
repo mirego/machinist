@@ -891,10 +891,15 @@ func TestTicketDetailShowsRequestChangesState(t *testing.T) {
 		t.Fatalf("second pass = %+v rounds %+v", again.GateRevise, again.GateRounds)
 	}
 
-	// A gate without revise offers nothing.
+	// A reload that takes revise away hides the button but keeps the rounds.
 	plainGates := gatedFactory()
 	f.server.factory = plainGates
 	f.server.engine.Factory = plainGates
+	if reloaded := get(waiting.ID); reloaded.GateRevise != nil || len(reloaded.GateRounds) != 1 {
+		t.Fatalf("after a reload without revise = %+v rounds %+v", reloaded.GateRevise, reloaded.GateRounds)
+	}
+
+	// A gate without revise offers nothing.
 	if plain := get(pauseJobAtGate(t, f, "plain-detail", "spec").ID); plain.GateRevise != nil {
 		t.Fatalf("plain gate shows revise %+v", plain.GateRevise)
 	}

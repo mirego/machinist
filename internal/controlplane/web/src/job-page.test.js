@@ -1428,8 +1428,13 @@ test("Request changes sends feedback from the Gate panel when the gate has revis
     if (name in dom.window) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value: dom.window[name] });
   }
   const calls = [];
+  let failNext = false;
   globalThis.fetch = async (url, init = {}) => {
     calls.push({ url, method: init.method || "GET", body: init.body });
+    if (url.endsWith("/request-changes") && failNext) {
+      failNext = false;
+      return { ok: false, status: 409, json: async () => ({ error: "this gate has used all its Request changes rounds; approve or deny it" }) };
+    }
     if (url.endsWith("/request-changes")) return { ok: true, status: 200, json: async () => ({ ...ticket, state: "working" }) };
     return { ok: true, status: 200, json: async () => ({ events: [], cursor: 0 }) };
   };
@@ -1477,9 +1482,18 @@ test("Request changes sends feedback from the Gate panel when the gate has revis
   assert.match(document.querySelector(".gate-feedback-hint").textContent, /Runs qualify → render again, then this gate reopens\. 2 of 3 rounds left\./);
   assert.equal(button("Send").disabled, true, "empty feedback cannot be sent");
 
-  // Escape goes back to Approve and Deny.
-  await act(async () => field.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  // A refused request keeps the text and says why; Escape then closes the
+  // field, clears the error, and gives focus back to Request changes.
+  await type(field, "Shorter summary.");
+  failNext = true;
+  await act(async () => field.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })));
+  assert.match(document.querySelector('.gate-panel [role="alert"]').textContent, /used all its Request changes rounds/);
+  assert.equal(document.querySelector(".gate-feedback-input").value, "Shorter summary.", "a refused request keeps the text");
+  assert.equal(refreshed, 0);
+  await act(async () => document.querySelector(".gate-feedback-input").dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
   assert.ok(button("Approve"), "escape cancels");
+  assert.equal(document.querySelector('.gate-panel [role="alert"]'), null, "closing the field clears its error");
+  assert.equal(document.activeElement, button("Request changes"), "focus returns to Request changes");
 
   // Feedback over the limit is flagged and cannot be sent.
   await click(button("Request changes"));
@@ -1489,7 +1503,7 @@ test("Request changes sends feedback from the Gate panel when the gate has revis
 
   await type(document.querySelector(".gate-feedback-input"), "  Item 3 is tracked in #2238.  ");
   await click(button("Send"));
-  const sent = calls.find(call => call.url.endsWith("/request-changes"));
+  const sent = calls.filter(call => call.url.endsWith("/request-changes")).at(-1);
   assert.ok(sent, "Send posts the request");
   assert.equal(sent.url, "/api/v1/tickets/t_1/request-changes");
   assert.equal(sent.method, "POST");
@@ -1497,11 +1511,13 @@ test("Request changes sends feedback from the Gate panel when the gate has revis
   assert.equal(refreshed, 1);
   assert.ok(button("Approve"), "the bar returns to its decisions after sending");
 
-  // Every round used: the button stays visible but disabled.
+  // Every round used: the button stays focusable but does nothing, and says why.
   await render({ ...base, ticket: { ...base.ticket, gate: { ...base.ticket.gate, revisions: 3 } } });
   const exhausted = button("Request changes");
-  assert.equal(exhausted.disabled, true);
-  assert.match(exhausted.title, /All 3 Request changes rounds are used/);
+  assert.equal(exhausted.getAttribute("aria-disabled"), "true");
+  assert.match(document.getElementById(exhausted.getAttribute("aria-describedby")).textContent, /All 3 Request changes rounds are used/);
+  await click(exhausted);
+  assert.equal(document.querySelector(".gate-feedback-input"), null, "an exhausted gate opens no field");
 
   // Viewers see the rounds but cannot request changes; a gate without revise offers nothing.
   await render(base, "viewer");
