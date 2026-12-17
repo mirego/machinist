@@ -856,3 +856,32 @@ func TestRetryFromAStepStaysInTheRevisionRound(t *testing.T) {
 		t.Fatalf("request for another gate = %v, want ErrNotWaiting", err)
 	}
 }
+
+func TestGateRoundsReadsTheLatestRoundsOfAGate(t *testing.T) {
+	at := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	entry := func(author, body string, minutes int) Entry {
+		return Entry{Kind: EntryComment, Author: author, Body: body, CreatedAt: at.Add(time.Duration(minutes) * time.Minute)}
+	}
+	entries := []Entry{
+		entry("bob", changesRequestedComment("approve", 1, "From an earlier attempt."), 0),
+		entry("bob", `Approved gate "approve".`, 1),
+		entry("alice", changesRequestedComment("approve", 1, "Item 2: note only.\nKeep item 3."), 2),
+		entry("alice", changesRequestedComment("publish", 1, "Another gate."), 3),
+		{Kind: EntryMessage, Author: "machinist", Body: changesRequestedComment("approve", 9, "Not a person's comment."), CreatedAt: at},
+		entry("carol", changesRequestedComment("approve", 2, "Item 3 is tracked in #2238."), 4),
+		entry("carol", `Requested changes at gate "approve" (round x): malformed`, 5),
+	}
+	got := GateRounds(entries, "approve", 2)
+	if len(got) != 2 {
+		t.Fatalf("GateRounds = %+v, want the 2 latest rounds", got)
+	}
+	if got[0].Round != 1 || got[0].By != "alice" || got[0].Feedback != "Item 2: note only.\nKeep item 3." || !got[0].At.Equal(at.Add(2*time.Minute)) {
+		t.Fatalf("round 1 = %+v", got[0])
+	}
+	if got[1].Round != 2 || got[1].By != "carol" || got[1].Feedback != "Item 3 is tracked in #2238." {
+		t.Fatalf("round 2 = %+v", got[1])
+	}
+	if rounds := GateRounds(entries, "approve", 0); rounds != nil {
+		t.Fatalf("no rounds used = %+v, want none", rounds)
+	}
+}

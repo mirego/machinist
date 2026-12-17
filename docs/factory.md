@@ -416,8 +416,11 @@ When an agent's work is almost right, the approver of a gate with `revise` can w
 change instead of approving or denying it. The job runs again from the `revise` step and pauses at
 the same gate with the new version, until the approver approves exactly what will be used next.
 
-1. **Ask:** Request changes with `POST /machinist/jobs/{id}/request-changes` or MCP
-   `request_changes`, with `{"feedback": "..."}`. It needs `run` scope, like approving. Feedback is
+1. **Ask:** On the job page, **Request changes** (next to Approve and Deny, for `admin` and
+   `member` users) opens a field for what should change and says which steps run again and how
+   many rounds are left; earlier requests are listed above the details. The same request works
+   with `POST /machinist/jobs/{id}/request-changes` or MCP `request_changes`, with
+   `{"feedback": "..."}`. It needs `run` scope, like approving. Feedback is
    required plain text, at most `4096` bytes; longer text is refused rather than cut. The request
    fails with `409` when the job is not waiting, the gate has no `revise`, the gate has used its
    `max_revisions` rounds, or a reload removed the gate or its `revise` step.
