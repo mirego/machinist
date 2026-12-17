@@ -3,6 +3,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -550,6 +551,7 @@ func (e *Engine) Assign(ctx context.Context, runnerName string, harnesses, label
 				return tickets.Transition{State: tickets.StateFailed, Message: message}
 			})
 		}
+		checkpoint = withGateFeedback(checkpoint, claim.Ticket.Gate)
 	}
 	var inputs map[string]string
 	if len(claim.Ticket.Vars) > 0 {
@@ -1396,4 +1398,42 @@ func HasAll(have, want []string) bool {
 		}
 	}
 	return true
+}
+
+// withGateFeedback returns the checkpoint a run sent back by Request changes
+// resumes from, with the new round added to protocol.GateFeedbackFile. The
+// runner restores checkpoint control files into $MACHINIST_DIR, so steps find
+// every round there without any runner change. The checkpoint is the one saved
+// when the job paused at the gate (its FailedStep names the gate), so building
+// the file again for a retried claim gives the same result. Any other run gets
+// the checkpoint unchanged.
+func withGateFeedback(checkpoint *protocol.Checkpoint, gate *tickets.Gate) *protocol.Checkpoint {
+	if checkpoint == nil || gate == nil || gate.Decision != tickets.GateDecisionChangesRequested || gate.Revisions < 1 {
+		return checkpoint
+	}
+	feedback := protocol.GateFeedback{Version: 1, Gate: checkpoint.FailedStep}
+	var earlier protocol.GateFeedback
+	if raw, ok := checkpoint.ControlFiles[protocol.GateFeedbackFile]; ok && json.Unmarshal([]byte(raw), &earlier) == nil && earlier.Gate == feedback.Gate {
+		for _, round := range earlier.Rounds {
+			if round.Round < gate.Revisions {
+				feedback.Rounds = append(feedback.Rounds, round)
+			}
+		}
+	}
+	round := protocol.GateFeedbackRound{Round: gate.Revisions, By: gate.DecidedBy, Feedback: gate.Reason}
+	if gate.DecidedAt != nil {
+		round.At = gate.DecidedAt.UTC()
+	}
+	feedback.Rounds = append(feedback.Rounds, round)
+	body, err := json.MarshalIndent(feedback, "", "  ")
+	if err != nil {
+		return checkpoint
+	}
+	copied := *checkpoint
+	copied.ControlFiles = maps.Clone(checkpoint.ControlFiles)
+	if copied.ControlFiles == nil {
+		copied.ControlFiles = map[string]string{}
+	}
+	copied.ControlFiles[protocol.GateFeedbackFile] = string(body) + "\n"
+	return &copied
 }

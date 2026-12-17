@@ -15,6 +15,12 @@ type Gate struct {
 	Message       string `json:"message"`
 	TimeoutMillis int64  `json:"timeout_millis,omitempty"`
 	Details       string `json:"details,omitempty"`
+	// Revise names the earlier step a person can send the job back to with
+	// feedback (Request changes). Empty means the gate only approves or denies.
+	Revise string `json:"revise,omitempty"`
+	// MaxRevisions caps the Request changes rounds at this gate. The factory
+	// sets it to DefaultMaxRevisions when Revise is set and it is not.
+	MaxRevisions int `json:"max_revisions,omitempty"`
 }
 
 // Trigger starts a downstream preset as a linked child job when this step runs.

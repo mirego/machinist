@@ -217,6 +217,21 @@ var mcpTools = []mcpTool{
 		scope:       tickets.ScopeRun,
 	},
 	{
+		Name:        "request_changes",
+		Description: "Send a job waiting at a gate back to the gate's revise step with feedback, so its steps run again and the gate reopens with a new version. Only gates with revise accept it, up to their round limit.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":       map[string]any{"type": "string", "description": "Job ID waiting at a gate (e.g. t_...)."},
+				"feedback": map[string]any{"type": "string", "description": "What should change, in plain words (required, at most 4096 bytes; longer text is refused)."},
+			},
+			"required":             []string{"id", "feedback"},
+			"additionalProperties": false,
+		},
+		Annotations: &mcpToolAnnotation{},
+		scope:       tickets.ScopeRun,
+	},
+	{
 		Name:        "rerun_job",
 		Description: "Start a new attempt for an ended job.",
 		InputSchema: map[string]any{
@@ -438,6 +453,8 @@ func (s *Server) handleMCPToolCall(r *http.Request, auth tickets.TokenAuth, requ
 		result, err = s.mcpApproveJob(r, auth, args)
 	case "deny_job":
 		result, err = s.mcpDenyJob(r, auth, args)
+	case "request_changes":
+		result, err = s.mcpRequestChanges(r, auth, args)
 	case "rerun_job":
 		result, err = s.mcpRerunJob(r, auth, args)
 	case "get_stats":
@@ -1013,6 +1030,37 @@ func (s *Server) mcpDecideGate(r *http.Request, auth tickets.TokenAuth, raw []by
 		return nil, err
 	}
 	s.audit(r, auditEvent, auth.ID, auth.Name, ticket.ID, "succeeded")
+	return s.mcpJobDetail(ctx, ticket)
+}
+
+func (s *Server) mcpRequestChanges(r *http.Request, auth tickets.TokenAuth, raw []byte) (any, error) {
+	var args struct {
+		ID       string `json:"id"`
+		Feedback string `json:"feedback"`
+	}
+	if err := decodeMCPArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
+		return nil, errors.New("id is required")
+	}
+	feedback, err := gateFeedback(args.Feedback)
+	if err != nil {
+		return nil, err
+	}
+	ctx := r.Context()
+	ticket, err := s.requestGateChanges(ctx, id, auth.Name, feedback)
+	if errors.Is(err, tickets.ErrNotFound) {
+		return nil, fmt.Errorf("job %q not found", id)
+	}
+	if errors.Is(err, tickets.ErrNotWaiting) {
+		return nil, fmt.Errorf("job %q is not waiting at a gate", id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.audit(r, "gate.changes_requested", auth.ID, auth.Name, ticket.ID, "succeeded")
 	return s.mcpJobDetail(ctx, ticket)
 }
 

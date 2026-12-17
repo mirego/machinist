@@ -169,6 +169,16 @@
             },
             "details": {
               "type": ["string", "null"]
+            },
+            "revise": {
+              "type": ["string", "null"],
+              "description": "Earlier step to run again when someone requests changes at this gate."
+            },
+            "max_revisions": {
+              "type": ["integer", "null"],
+              "minimum": 1,
+              "maximum": 20,
+              "description": "Most Request changes rounds at this gate. Defaults to 5 when revise is set."
             }
           }
         }

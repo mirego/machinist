@@ -33,6 +33,9 @@ const (
 	GateDecisionApproved = "approved"
 	GateDecisionDenied   = "denied"
 	GateDecisionTimedOut = "timed_out"
+	// GateDecisionChangesRequested sends a waiting job back to its gate's
+	// revise step with feedback. The job pauses at the same gate again.
+	GateDecisionChangesRequested = "changes_requested"
 
 	// A pull request's state, as Machinist last read it from GitHub.
 	PROpen   = "open"
@@ -68,6 +71,7 @@ var (
 	ErrTicketEnded       = errors.New("ticket has ended")
 	ErrNotWorking        = errors.New("ticket is not working")
 	ErrNotWaiting        = errors.New("ticket is not waiting at a gate")
+	ErrRevisionLimit     = errors.New("this gate has used all its Request changes rounds; approve or deny it")
 	ErrTokenExists       = errors.New("an active token with this name exists")
 	ErrAutomationExists  = errors.New("an automation with this name already exists")
 	ErrNoCheckpoint      = errors.New("no saved checkpoint is available to resume from")
@@ -88,6 +92,7 @@ CREATE TABLE IF NOT EXISTS tickets (
   gate_waiting_since TEXT, gate_timeout_at TEXT, gate_decided_by TEXT NOT NULL DEFAULT '', gate_decided_at TEXT,
   gate_decision TEXT NOT NULL DEFAULT '', gate_reason TEXT NOT NULL DEFAULT '', remaining_timeout_ms BIGINT,
   parent_ticket_id TEXT NOT NULL DEFAULT '', merge_sha TEXT NOT NULL DEFAULT '',
+  gate_revisions INTEGER NOT NULL DEFAULT 0,
   seq INTEGER NOT NULL DEFAULT 0);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_ticket_per_issue ON tickets(repo, issue_number)
   WHERE issue_number IS NOT NULL AND state IN ('working','waiting','needs_you','pr_ready');
@@ -392,12 +397,15 @@ type Gate struct {
 	DecidedAt    *time.Time `json:"decided_at,omitempty"`
 	Decision     string     `json:"decision,omitempty"`
 	Reason       string     `json:"reason,omitempty"`
+	// Revisions counts the Request changes rounds used at the current gate.
+	Revisions int `json:"revisions,omitempty"`
 }
 
 func (g Gate) isEmpty() bool {
 	return g.Step == "" && g.Message == "" && g.Details == "" &&
 		g.WaitingSince == nil && g.TimeoutAt == nil &&
-		g.DecidedBy == "" && g.DecidedAt == nil && g.Decision == "" && g.Reason == ""
+		g.DecidedBy == "" && g.DecidedAt == nil && g.Decision == "" && g.Reason == "" &&
+		g.Revisions == 0
 }
 
 // Branch is the one branch every run of this ticket works on.
@@ -708,6 +716,10 @@ func openSQLite(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err = addColumns(db, "tickets", "gate_revisions INTEGER NOT NULL DEFAULT 0"); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err = addColumns(db, "tickets", "base_branch TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
 		return nil, err
@@ -871,9 +883,9 @@ func decodeVars(raw string) (map[string]string, error) {
 	return vars, nil
 }
 
-const ticketColumns = `id,source,origin,source_url,repo,COALESCE(base_branch,''),issue_number,title,state,agent,COALESCE(harness,''),COALESCE(model,''),COALESCE(runs_on,''),COALESCE(vars,''),pr_number,COALESCE(previous_pr_number,0),created_by,human_commits,merged_at,created_at,updated_at,COALESCE(pr_state,''),pr_state_at,COALESCE(shipping,''),COALESCE(merge_gate_decision,''),COALESCE(merge_gate_risk,''),COALESCE(merge_gate_reason,''),COALESCE(steward_retries,0),COALESCE(gate_step,''),COALESCE(gate_message,''),COALESCE(gate_details,''),gate_waiting_since,gate_timeout_at,COALESCE(gate_decided_by,''),gate_decided_at,COALESCE(gate_decision,''),COALESCE(gate_reason,''),remaining_timeout_ms,COALESCE(parent_ticket_id,''),COALESCE(merge_sha,'')`
+const ticketColumns = `id,source,origin,source_url,repo,COALESCE(base_branch,''),issue_number,title,state,agent,COALESCE(harness,''),COALESCE(model,''),COALESCE(runs_on,''),COALESCE(vars,''),pr_number,COALESCE(previous_pr_number,0),created_by,human_commits,merged_at,created_at,updated_at,COALESCE(pr_state,''),pr_state_at,COALESCE(shipping,''),COALESCE(merge_gate_decision,''),COALESCE(merge_gate_risk,''),COALESCE(merge_gate_reason,''),COALESCE(steward_retries,0),COALESCE(gate_step,''),COALESCE(gate_message,''),COALESCE(gate_details,''),gate_waiting_since,gate_timeout_at,COALESCE(gate_decided_by,''),gate_decided_at,COALESCE(gate_decision,''),COALESCE(gate_reason,''),remaining_timeout_ms,COALESCE(parent_ticket_id,''),COALESCE(merge_sha,''),COALESCE(gate_revisions,0)`
 
-const ticketColumnsT = `t.id,t.source,t.origin,t.source_url,t.repo,COALESCE(t.base_branch,''),t.issue_number,t.title,t.state,t.agent,COALESCE(t.harness,''),COALESCE(t.model,''),COALESCE(t.runs_on,''),COALESCE(t.vars,''),t.pr_number,COALESCE(t.previous_pr_number,0),t.created_by,t.human_commits,t.merged_at,t.created_at,t.updated_at,COALESCE(t.pr_state,''),t.pr_state_at,COALESCE(t.shipping,''),COALESCE(t.merge_gate_decision,''),COALESCE(t.merge_gate_risk,''),COALESCE(t.merge_gate_reason,''),COALESCE(t.steward_retries,0),COALESCE(t.gate_step,''),COALESCE(t.gate_message,''),COALESCE(t.gate_details,''),t.gate_waiting_since,t.gate_timeout_at,COALESCE(t.gate_decided_by,''),t.gate_decided_at,COALESCE(t.gate_decision,''),COALESCE(t.gate_reason,''),t.remaining_timeout_ms,COALESCE(t.parent_ticket_id,''),COALESCE(t.merge_sha,'')`
+const ticketColumnsT = `t.id,t.source,t.origin,t.source_url,t.repo,COALESCE(t.base_branch,''),t.issue_number,t.title,t.state,t.agent,COALESCE(t.harness,''),COALESCE(t.model,''),COALESCE(t.runs_on,''),COALESCE(t.vars,''),t.pr_number,COALESCE(t.previous_pr_number,0),t.created_by,t.human_commits,t.merged_at,t.created_at,t.updated_at,COALESCE(t.pr_state,''),t.pr_state_at,COALESCE(t.shipping,''),COALESCE(t.merge_gate_decision,''),COALESCE(t.merge_gate_risk,''),COALESCE(t.merge_gate_reason,''),COALESCE(t.steward_retries,0),COALESCE(t.gate_step,''),COALESCE(t.gate_message,''),COALESCE(t.gate_details,''),t.gate_waiting_since,t.gate_timeout_at,COALESCE(t.gate_decided_by,''),t.gate_decided_at,COALESCE(t.gate_decision,''),COALESCE(t.gate_reason,''),t.remaining_timeout_ms,COALESCE(t.parent_ticket_id,''),COALESCE(t.merge_sha,''),COALESCE(t.gate_revisions,0)`
 
 type scanner interface{ Scan(...any) error }
 
@@ -885,7 +897,7 @@ func scanTicketWithPrefix(row scanner, prefix ...any) (Ticket, error) {
 	var gate Gate
 	dest := make([]any, 0, len(prefix)+40)
 	dest = append(dest, prefix...)
-	dest = append(dest, &ticket.ID, &ticket.Source, &ticket.Origin, &ticket.SourceURL, &ticket.Repo, &ticket.BaseBranch, &issue, &ticket.Title, &ticket.State, &ticket.Agent, &ticket.Harness, &ticket.Model, &runsOn, &rawVars, &pr, &ticket.PreviousPRNumber, &ticket.CreatedBy, &commits, &merged, &created, &updated, &ticket.PRState, &prStateAt, &ticket.Shipping, &ticket.MergeGateDecision, &ticket.MergeGateRisk, &ticket.MergeGateReason, &ticket.StewardRetries, &gate.Step, &gate.Message, &gate.Details, &gateWaitingSince, &gateTimeoutAt, &gate.DecidedBy, &gateDecidedAt, &gate.Decision, &gate.Reason, &remainingTimeout, &ticket.ParentTicketID, &ticket.MergeSHA)
+	dest = append(dest, &ticket.ID, &ticket.Source, &ticket.Origin, &ticket.SourceURL, &ticket.Repo, &ticket.BaseBranch, &issue, &ticket.Title, &ticket.State, &ticket.Agent, &ticket.Harness, &ticket.Model, &runsOn, &rawVars, &pr, &ticket.PreviousPRNumber, &ticket.CreatedBy, &commits, &merged, &created, &updated, &ticket.PRState, &prStateAt, &ticket.Shipping, &ticket.MergeGateDecision, &ticket.MergeGateRisk, &ticket.MergeGateReason, &ticket.StewardRetries, &gate.Step, &gate.Message, &gate.Details, &gateWaitingSince, &gateTimeoutAt, &gate.DecidedBy, &gateDecidedAt, &gate.Decision, &gate.Reason, &remainingTimeout, &ticket.ParentTicketID, &ticket.MergeSHA, &gate.Revisions)
 	if err := row.Scan(dest...); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Ticket{}, ErrNotFound
@@ -1741,6 +1753,57 @@ func (s *Store) ApproveGate(ctx context.Context, ticketID, by, reason, nextStep 
 	return updated, err
 }
 
+// RequestGateChanges sends a ticket waiting at a gate back to the gate's
+// revise step with a person's feedback, as one more round of at most
+// maxRevisions. Like ApproveGate, it records the request in the timeline and
+// sets the ticket working with the gate's checkpoint, so the next run resumes
+// at reviseStep with the workspace as it was at the gate. The gate's tracker
+// report is kept: issue trackers hear about the gate once, not every round.
+func (s *Store) RequestGateChanges(ctx context.Context, ticketID, by, feedback, reviseStep string, maxRevisions int) (Ticket, error) {
+	reviseStep = strings.TrimSpace(reviseStep)
+	if reviseStep == "" {
+		return Ticket{}, ErrInvalidResumeStep
+	}
+	by = strings.TrimSpace(by)
+	feedback = strings.TrimSpace(feedback)
+	var updated Ticket
+	err := s.inTx(ctx, func(tx querier) error {
+		ticket, err := s.loadTicketForUpdate(ctx, tx, ticketID)
+		if err != nil {
+			return err
+		}
+		if ticket.State != StateWaiting || ticket.Gate == nil || ticket.Gate.Step == "" {
+			return ErrNotWaiting
+		}
+		if ticket.Gate.Revisions >= maxRevisions {
+			return ErrRevisionLimit
+		}
+		checkpointRunID, _, err := latestCheckpoint(ctx, tx, ticketID)
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		round := ticket.Gate.Revisions + 1
+		comment := fmt.Sprintf("Requested changes at gate %q (round %d): %s", ticket.Gate.Step, round, feedback)
+		if err = insertEntry(ctx, tx, ticketID, EntryComment, by, comment, nil, now); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE tickets SET
+			state=?,resume_from_step=?,resume_checkpoint_run=?,
+			gate_step='',gate_message='',gate_details='',gate_waiting_since=NULL,gate_timeout_at=NULL,
+			gate_decided_by=?,gate_decided_at=?,gate_decision=?,gate_reason=?,gate_revisions=?,
+			updated_at=? WHERE id=?`,
+			StateWorking, reviseStep, checkpointRunID,
+			by, stamp(now), GateDecisionChangesRequested, feedback, round,
+			stamp(now), ticketID); err != nil {
+			return err
+		}
+		updated, err = loadTicket(ctx, tx, ticketID)
+		return err
+	})
+	return updated, err
+}
+
 // DenyGate denies a ticket waiting at a human approval gate, recording the
 // decision and transitioning the ticket to StateCancelled.
 func (s *Store) DenyGate(ctx context.Context, ticketID, by, reason string) (Ticket, error) {
@@ -2135,8 +2198,14 @@ func applyTransition(ctx context.Context, q querier, ticket Ticket, transition T
 				timeoutAt = stamp(*transition.Gate.TimeoutAt)
 			}
 		}
-		if _, err := q.ExecContext(ctx, `UPDATE tickets SET gate_step=?,gate_message=?,gate_details=?,gate_waiting_since=?,gate_timeout_at=?,gate_decided_by='',gate_decided_at=NULL,gate_decision='',gate_reason=? WHERE id=?`,
-			step, message, details, waitingSince, timeoutAt, "", ticket.ID); err != nil {
+		// A job sent back by Request changes keeps its rounds when it pauses
+		// again; reaching a gate any other way starts them at zero.
+		revisions := 0
+		if ticket.Gate != nil && ticket.Gate.Decision == GateDecisionChangesRequested {
+			revisions = ticket.Gate.Revisions
+		}
+		if _, err := q.ExecContext(ctx, `UPDATE tickets SET gate_step=?,gate_message=?,gate_details=?,gate_waiting_since=?,gate_timeout_at=?,gate_decided_by='',gate_decided_at=NULL,gate_decision='',gate_reason=?,gate_revisions=? WHERE id=?`,
+			step, message, details, waitingSince, timeoutAt, "", revisions, ticket.ID); err != nil {
 			return err
 		}
 	} else {

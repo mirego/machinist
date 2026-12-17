@@ -41,7 +41,7 @@ func writeTicketError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, err)
 	case errors.Is(err, tickets.ErrNotFound):
 		writeError(w, http.StatusNotFound, err)
-	case errors.Is(err, tickets.ErrTicketEnded), errors.Is(err, tickets.ErrStillWorking), errors.Is(err, tickets.ErrNotWaiting), errors.Is(err, errGateUnresumable):
+	case errors.Is(err, tickets.ErrTicketEnded), errors.Is(err, tickets.ErrStillWorking), errors.Is(err, tickets.ErrNotWaiting), errors.Is(err, tickets.ErrRevisionLimit), errors.Is(err, errGateUnresumable):
 		writeError(w, http.StatusConflict, err)
 	default:
 		writeError(w, http.StatusInternalServerError, err)
@@ -648,66 +648,106 @@ func normalizeGateReason(reason string) string {
 	return strings.TrimSpace(truncateUTF8(reason, maxGateReasonBytes))
 }
 
-func decodeGateReason(w http.ResponseWriter, r *http.Request) (string, bool) {
+// gateRequest is the optional JSON body of a gate decision.
+type gateRequest struct {
+	Reason   string `json:"reason"`
+	Feedback string `json:"feedback"`
+}
+
+func decodeGateRequest(w http.ResponseWriter, r *http.Request) (gateRequest, bool) {
+	var request gateRequest
 	if r.Body == nil {
-		return "", true
+		return request, true
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
-		return "", false
+		return request, false
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
-		return "", true
+		return request, true
 	}
 	if !hasBearerHeader(r) {
 		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil || mediaType != "application/json" {
 			writeError(w, http.StatusUnsupportedMediaType, errors.New("Content-Type must be application/json"))
-			return "", false
+			return request, false
 		}
-	}
-	var request struct {
-		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal(body, &request); err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
-		return "", false
+		return request, false
 	}
-	return normalizeGateReason(request.Reason), true
+	return request, true
 }
 
-func (s *Server) approveGate(ctx context.Context, id, by, reason string) (tickets.Ticket, error) {
+func decodeGateReason(w http.ResponseWriter, r *http.Request) (string, bool) {
+	request, ok := decodeGateRequest(w, r)
+	return normalizeGateReason(request.Reason), ok
+}
+
+// maxGateFeedbackBytes bounds the feedback of one Request changes round.
+const maxGateFeedbackBytes = 4096
+
+// gateFeedback checks the feedback of a Request changes round. Unlike a
+// reason, feedback is required and is refused rather than truncated: the
+// agent must get what the person wrote.
+func gateFeedback(raw string) (string, error) {
+	feedback := strings.TrimSpace(raw)
+	switch {
+	case feedback == "":
+		return "", fmt.Errorf("%w: feedback is required: say what should change", sources.ErrInvalidRequest)
+	case !utf8.ValidString(feedback) || strings.ContainsRune(feedback, '\x00'):
+		return "", fmt.Errorf("%w: feedback must be valid UTF-8 text", sources.ErrInvalidRequest)
+	case len(feedback) > maxGateFeedbackBytes:
+		return "", fmt.Errorf("%w: feedback is %d bytes; keep it under %d", sources.ErrInvalidRequest, len(feedback), maxGateFeedbackBytes)
+	}
+	return feedback, nil
+}
+
+// waitingGate finds the current pipeline step of the gate a ticket waits at,
+// so a decision follows the factory as it is now and refuses one a reload made
+// impossible.
+func (s *Server) waitingGate(ctx context.Context, id string) (tickets.Ticket, factory.Preset, int, error) {
 	existing, err := s.store.Ticket(ctx, id)
 	if err != nil {
-		return tickets.Ticket{}, err
+		return tickets.Ticket{}, factory.Preset{}, 0, err
 	}
 	if existing.State != tickets.StateWaiting {
-		return tickets.Ticket{}, tickets.ErrNotWaiting
+		return tickets.Ticket{}, factory.Preset{}, 0, tickets.ErrNotWaiting
 	}
 	gateStep := ""
 	if existing.Gate != nil {
 		gateStep = existing.Gate.Step
 	}
 	if gateStep == "" {
-		return tickets.Ticket{}, fmt.Errorf("%w: ticket %q has no active gate step", errGateUnresumable, existing.ID)
+		return tickets.Ticket{}, factory.Preset{}, 0, fmt.Errorf("%w: ticket %q has no active gate step", errGateUnresumable, existing.ID)
 	}
 	loaded := s.state().factory
 	if loaded == nil {
-		return tickets.Ticket{}, fmt.Errorf("%w: pipeline %q is no longer in the factory; cancel this job instead", errGateUnresumable, existing.Agent)
+		return tickets.Ticket{}, factory.Preset{}, 0, fmt.Errorf("%w: pipeline %q is no longer in the factory; cancel this job instead", errGateUnresumable, existing.Agent)
 	}
 	preset, ok := loaded.Preset(existing.Agent)
 	if !ok {
-		return tickets.Ticket{}, fmt.Errorf("%w: pipeline %q is no longer in the factory; cancel this job instead", errGateUnresumable, existing.Agent)
+		return tickets.Ticket{}, factory.Preset{}, 0, fmt.Errorf("%w: pipeline %q is no longer in the factory; cancel this job instead", errGateUnresumable, existing.Agent)
 	}
 	gateIdx := presetStepIndex(preset, gateStep)
 	if gateIdx < 0 {
-		return tickets.Ticket{}, fmt.Errorf("%w: gate step %q is no longer in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
+		return tickets.Ticket{}, factory.Preset{}, 0, fmt.Errorf("%w: gate step %q is no longer in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
 	}
 	if preset.Steps[gateIdx].Gate == nil {
-		return tickets.Ticket{}, fmt.Errorf("%w: step %q in pipeline %q is no longer a gate; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
+		return tickets.Ticket{}, factory.Preset{}, 0, fmt.Errorf("%w: step %q in pipeline %q is no longer a gate; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
 	}
+	return existing, preset, gateIdx, nil
+}
+
+func (s *Server) approveGate(ctx context.Context, id, by, reason string) (tickets.Ticket, error) {
+	existing, preset, gateIdx, err := s.waitingGate(ctx, id)
+	if err != nil {
+		return tickets.Ticket{}, err
+	}
+	gateStep := existing.Gate.Step
 	if gateIdx+1 >= len(preset.Steps) {
 		return tickets.Ticket{}, fmt.Errorf("%w: gate step %q has no following step in pipeline %q; cancel this job instead", errGateUnresumable, gateStep, existing.Agent)
 	}
@@ -720,6 +760,59 @@ func (s *Server) approveGate(ctx context.Context, id, by, reason string) (ticket
 		s.engine.UnpinBefore(ticket.ID, ticket.UpdatedAt)
 	}
 	return ticket, nil
+}
+
+// requestGateChanges sends a waiting job back to its gate's revise step with
+// feedback, when the gate (as the factory defines it now) allows it.
+func (s *Server) requestGateChanges(ctx context.Context, id, by, feedback string) (tickets.Ticket, error) {
+	existing, preset, gateIdx, err := s.waitingGate(ctx, id)
+	if err != nil {
+		return tickets.Ticket{}, err
+	}
+	gate := preset.Steps[gateIdx].Gate
+	if gate.Revise == "" {
+		return tickets.Ticket{}, fmt.Errorf("%w: gate %q does not offer Request changes; approve or deny it", errGateUnresumable, existing.Gate.Step)
+	}
+	if reviseIdx := presetStepIndex(preset, gate.Revise); reviseIdx < 0 || reviseIdx >= gateIdx {
+		return tickets.Ticket{}, fmt.Errorf("%w: gate %q revises step %q, which is no longer before it in pipeline %q; approve or deny it", errGateUnresumable, existing.Gate.Step, gate.Revise, existing.Agent)
+	}
+	ticket, err := s.store.RequestGateChanges(ctx, id, by, feedback, gate.Revise, gate.MaxRevisions)
+	if err != nil {
+		return tickets.Ticket{}, err
+	}
+	if s.engine != nil {
+		s.engine.UnpinBefore(ticket.ID, ticket.UpdatedAt)
+	}
+	return ticket, nil
+}
+
+// decodeGateFeedback reads and checks the feedback of a Request changes round.
+func decodeGateFeedback(w http.ResponseWriter, r *http.Request) (string, bool) {
+	request, ok := decodeGateRequest(w, r)
+	if !ok {
+		return "", false
+	}
+	feedback, err := gateFeedback(request.Feedback)
+	if err != nil {
+		writeTicketError(w, err)
+		return "", false
+	}
+	return feedback, true
+}
+
+func (s *Server) requestChangesTicket(w http.ResponseWriter, r *http.Request, tokenName string) {
+	feedback, ok := decodeGateFeedback(w, r)
+	if !ok {
+		return
+	}
+	ticket, err := s.requestGateChanges(r.Context(), r.PathValue("id"), tokenName, feedback)
+	if err != nil {
+		writeTicketError(w, err)
+		return
+	}
+	actorID, actorName := s.actorInfo(r, tokenName)
+	s.audit(r, "gate.changes_requested", actorID, actorName, ticket.ID, "succeeded")
+	s.writeTicket(w, r, http.StatusOK, ticket)
 }
 
 func (s *Server) denyGate(ctx context.Context, id, by, reason string) (tickets.Ticket, error) {

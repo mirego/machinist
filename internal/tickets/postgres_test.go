@@ -643,12 +643,19 @@ func TestPostgresMigrationV15AddsEventTypeIndex(t *testing.T) {
 	}
 }
 
-func TestPostgresMigrationV16AddsScorerTables(t *testing.T) {
-	last := postgresMigrations[len(postgresMigrations)-1]
-	if last.version != 16 {
-		t.Fatalf("latest postgres migration = v%d, want v16", last.version)
+func migrationVersion(t *testing.T, version int) postgresMigration {
+	t.Helper()
+	for _, migration := range postgresMigrations {
+		if migration.version == version {
+			return migration
+		}
 	}
-	joined := strings.Join(last.statements, "\n")
+	t.Fatalf("no postgres migration v%d", version)
+	return postgresMigration{}
+}
+
+func TestPostgresMigrationV16AddsScorerTables(t *testing.T) {
+	joined := strings.Join(migrationVersion(t, 16).statements, "\n")
 	for _, want := range []string{
 		`CREATE TABLE IF NOT EXISTS run_scorer_snapshots`,
 		`CREATE TABLE IF NOT EXISTS scorer_observations`,
@@ -659,6 +666,17 @@ func TestPostgresMigrationV16AddsScorerTables(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("v16 migration missing %q:\n%s", want, joined)
 		}
+	}
+}
+
+func TestPostgresMigrationV17AddsGateRevisions(t *testing.T) {
+	last := postgresMigrations[len(postgresMigrations)-1]
+	if last.version != 17 {
+		t.Fatalf("latest postgres migration = v%d, want v17", last.version)
+	}
+	joined := strings.Join(last.statements, "\n")
+	if want := `ALTER TABLE tickets ADD COLUMN IF NOT EXISTS gate_revisions INTEGER NOT NULL DEFAULT 0`; !strings.Contains(joined, want) {
+		t.Fatalf("v17 migration missing %q:\n%s", want, joined)
 	}
 }
 

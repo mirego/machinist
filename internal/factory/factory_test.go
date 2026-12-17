@@ -1159,3 +1159,123 @@ steps:
 		}
 	})
 }
+
+func TestGateReviseParsingAndValidation(t *testing.T) {
+	t.Run("revise, default limit, and extends overrides", func(t *testing.T) {
+		files := map[string]string{
+			"presets/review.yaml": `description: Review with revisions.
+steps:
+  - name: collect
+    run: collect.sh
+  - name: qualify
+    run: qualify.sh
+  - name: render
+    run: render.sh
+  - name: approve
+    gate:
+      message: Review ready.
+      revise: qualify
+  - name: post
+    run: post.sh
+`,
+			"presets/review-strict.yaml": `extends: review
+steps:
+  - name: approve
+    gate:
+      max_revisions: 2
+`,
+			"presets/review-plain.yaml": `extends: review
+steps:
+  - name: approve
+    gate:
+      revise: null
+`,
+		}
+		loaded, err := Load(writeFiles(t, files))
+		if err != nil {
+			t.Fatalf("Load() err = %v", err)
+		}
+		if gate := loaded.Presets["review"].Steps[3].Gate; gate == nil || gate.Revise != "qualify" || gate.MaxRevisions != DefaultMaxRevisions {
+			t.Fatalf("review gate = %+v, want revise qualify with the default limit", gate)
+		}
+		if gate := loaded.Presets["review-strict"].Steps[3].Gate; gate == nil || gate.Revise != "qualify" || gate.MaxRevisions != 2 || gate.Message != "Review ready." {
+			t.Fatalf("review-strict gate = %+v, want the inherited revise with max 2", gate)
+		}
+		if gate := loaded.Presets["review-plain"].Steps[3].Gate; gate == nil || gate.Revise != "" || gate.MaxRevisions != 0 {
+			t.Fatalf("review-plain gate = %+v, want revise cleared", gate)
+		}
+	})
+
+	t.Run("validation errors", func(t *testing.T) {
+		const head = "description: Bad.\nsteps:\n"
+		for _, tc := range []struct {
+			name, steps, want string
+		}{
+			{
+				name:  "unknown step",
+				steps: "  - name: a\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: nope\n  - name: c\n    run: true\n",
+				want:  `gate revise names step "nope", which is not in this pipeline`,
+			},
+			{
+				name:  "step after the gate",
+				steps: "  - name: a\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: c\n  - name: c\n    run: true\n",
+				want:  `gate revise step "c" must come before the gate`,
+			},
+			{
+				name:  "the gate itself",
+				steps: "  - name: a\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: approve\n  - name: c\n    run: true\n",
+				want:  `gate revise step "approve" must come before the gate`,
+			},
+			{
+				name:  "first step",
+				steps: "  - name: a\n    run: true\n  - name: b\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: a\n  - name: c\n    run: true\n",
+				want:  `gate revise step "a" cannot be the first step`,
+			},
+			{
+				name:  "checkout itself",
+				steps: "  - name: prep\n    run: true\n  - name: checkout\n    run: true\n  - name: b\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: checkout\n  - name: c\n    run: true\n",
+				want:  `gate revise step "checkout" must come after checkout`,
+			},
+			{
+				name:  "past another gate",
+				steps: "  - name: a\n    run: true\n  - name: b\n    run: true\n  - name: first\n    gate: First?\n  - name: d\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: b\n  - name: e\n    run: true\n",
+				want:  `reaches back past gate "first"`,
+			},
+			{
+				name:  "past a trigger",
+				steps: "  - name: a\n    run: true\n  - name: b\n    run: true\n  - name: spawn\n    trigger: other\n  - name: approve\n    gate:\n      message: Go?\n      revise: b\n  - name: e\n    run: true\n",
+				want:  `reaches back past trigger "spawn"`,
+			},
+			{
+				name:  "limit without revise",
+				steps: "  - name: a\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      max_revisions: 3\n  - name: c\n    run: true\n",
+				want:  "gate max_revisions needs revise",
+			},
+			{
+				name:  "limit out of range",
+				steps: "  - name: a\n    run: true\n  - name: b\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: b\n      max_revisions: 21\n  - name: c\n    run: true\n",
+				want:  "gate max_revisions must be a whole number from 1 to 20",
+			},
+			{
+				name:  "limit not a number",
+				steps: "  - name: a\n    run: true\n  - name: b\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: b\n      max_revisions: many\n  - name: c\n    run: true\n",
+				want:  "gate max_revisions must be a whole number from 1 to 20",
+			},
+			{
+				name:  "revise not a string",
+				steps: "  - name: a\n    run: true\n  - name: approve\n    gate:\n      message: Go?\n      revise: [a]\n  - name: c\n    run: true\n",
+				want:  "gate revise must be a step name",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				files := map[string]string{
+					"presets/other.yaml":   "description: Child.\nsteps:\n  - name: a\n    run: true\n",
+					"presets/default.yaml": head + tc.steps,
+				}
+				if _, err := Load(writeFiles(t, files)); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("Load() err = %v, want %q", err, tc.want)
+				}
+			})
+		}
+	})
+}

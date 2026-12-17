@@ -463,6 +463,12 @@ var postgresMigrations = []postgresMigration{
 			`CREATE INDEX IF NOT EXISTS idx_scorer_observations_status ON scorer_observations(status, seq, id)`,
 		},
 	},
+	{
+		version: 17,
+		statements: []string{
+			`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS gate_revisions INTEGER NOT NULL DEFAULT 0`,
+		},
+	},
 }
 
 func postgresMaxOpenConns() (int, error) {
