@@ -3,9 +3,11 @@ package tartrunner
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -148,5 +150,60 @@ func TestAugmentPathNoDuplicates(t *testing.T) {
 	want := "/usr/local/bin:/usr/bin:/opt/homebrew/bin:/bin"
 	if got != want {
 		t.Fatalf("augmentPath = %q, want %q", got, want)
+	}
+}
+
+type fakeSyncer struct {
+	err error
+}
+
+func (f fakeSyncer) Sync() error {
+	return f.err
+}
+
+func TestSyncExchangeFileToleratesFilesystemsWithoutFsync(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.ENOTTY, syscall.ENOTSUP, syscall.EINVAL} {
+		err := &os.PathError{Op: "sync", Path: DefaultExchangeDirectory + "/result.json.tmp", Err: errno}
+		if got := syncExchangeFile(fakeSyncer{err: err}); got != nil {
+			t.Fatalf("%v: got %v, want nil", errno, got)
+		}
+	}
+}
+
+func TestSyncExchangeFileReportsRealFailures(t *testing.T) {
+	for _, failure := range []error{
+		&os.PathError{Op: "sync", Path: "result.json.tmp", Err: syscall.EIO},
+		&os.PathError{Op: "sync", Path: "result.json.tmp", Err: syscall.ENOSPC},
+		errors.New("disk on fire"),
+	} {
+		if got := syncExchangeFile(fakeSyncer{err: failure}); !errors.Is(got, failure) {
+			t.Fatalf("got %v, want %v", got, failure)
+		}
+	}
+}
+
+func TestSyncExchangeFileSyncsARealFile(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "result.json.tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := syncExchangeFile(file); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteResultAtomicPublishesWhenFsyncIsUnsupported(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "result.json")
+	if err := writeResultAtomic(path, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil || string(body) != "{}" {
+		t.Fatalf("result = %q, %v", body, err)
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temporary result left behind: %v", err)
 	}
 }
