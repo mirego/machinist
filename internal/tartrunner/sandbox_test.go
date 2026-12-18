@@ -161,23 +161,59 @@ func (f fakeSyncer) Sync() error {
 	return f.err
 }
 
-func TestSyncExchangeFileToleratesFilesystemsWithoutFsync(t *testing.T) {
-	for _, errno := range []syscall.Errno{syscall.ENOTTY, syscall.ENOTSUP, syscall.EINVAL} {
-		err := &os.PathError{Op: "sync", Path: DefaultExchangeDirectory + "/result.json.tmp", Err: errno}
-		if got := syncExchangeFile(fakeSyncer{err: err}); got != nil {
-			t.Fatalf("%v: got %v, want nil", errno, got)
+func exchangeSyncError(errno syscall.Errno) error {
+	return &os.PathError{Op: "sync", Path: DefaultExchangeDirectory + "/result.json.tmp", Err: errno}
+}
+
+func TestSyncFallsBackToPlainFsyncWhenFullFsyncIsUnsupported(t *testing.T) {
+	calls := 0
+	fsync := func() error {
+		calls++
+		return nil
+	}
+	if err := syncWithFallback(fakeSyncer{err: exchangeSyncError(syscall.ENOTTY)}, fsync); err != nil {
+		t.Fatalf("got %v, want nil", err)
+	}
+	if calls != 1 {
+		t.Fatalf("plain fsync called %d times, want 1", calls)
+	}
+}
+
+func TestSyncDoesNotCallPlainFsyncWhenSyncWorks(t *testing.T) {
+	fsync := func() error {
+		t.Fatal("plain fsync must not run when Sync succeeds")
+		return nil
+	}
+	if err := syncWithFallback(fakeSyncer{}, fsync); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSyncReportsRealFailuresWithoutFallingBack(t *testing.T) {
+	fsync := func() error {
+		t.Fatal("plain fsync must only run after ENOTTY")
+		return nil
+	}
+	for _, failure := range []error{exchangeSyncError(syscall.EIO), exchangeSyncError(syscall.ENOSPC), errors.New("disk on fire")} {
+		if got := syncWithFallback(fakeSyncer{err: failure}, fsync); !errors.Is(got, failure) {
+			t.Fatalf("got %v, want %v", got, failure)
 		}
 	}
 }
 
-func TestSyncExchangeFileReportsRealFailures(t *testing.T) {
-	for _, failure := range []error{
-		&os.PathError{Op: "sync", Path: "result.json.tmp", Err: syscall.EIO},
-		&os.PathError{Op: "sync", Path: "result.json.tmp", Err: syscall.ENOSPC},
-		errors.New("disk on fire"),
-	} {
-		if got := syncExchangeFile(fakeSyncer{err: failure}); !errors.Is(got, failure) {
-			t.Fatalf("got %v, want %v", got, failure)
+func TestSyncReportsPlainFsyncFailure(t *testing.T) {
+	failure := syscall.EIO
+	fsync := func() error { return failure }
+	if got := syncWithFallback(fakeSyncer{err: exchangeSyncError(syscall.ENOTTY)}, fsync); !errors.Is(got, failure) {
+		t.Fatalf("got %v, want %v", got, failure)
+	}
+}
+
+func TestSyncToleratesMountsThatCannotSyncAtAll(t *testing.T) {
+	for _, unsupported := range []syscall.Errno{syscall.ENOTTY, syscall.ENOTSUP, syscall.EINVAL} {
+		fsync := func() error { return unsupported }
+		if got := syncWithFallback(fakeSyncer{err: exchangeSyncError(syscall.ENOTTY)}, fsync); got != nil {
+			t.Fatalf("%v: got %v, want nil", unsupported, got)
 		}
 	}
 }

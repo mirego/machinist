@@ -240,8 +240,17 @@ type syncer interface {
 	Sync() error
 }
 
-func syncExchangeFile(file syncer) error {
+func syncExchangeFile(file *os.File) error {
+	return syncWithFallback(file, func() error {
+		return syscall.Fsync(int(file.Fd()))
+	})
+}
+
+func syncWithFallback(file syncer, fsync func() error) error {
 	err := file.Sync()
+	if errors.Is(err, syscall.ENOTTY) {
+		err = fsync()
+	}
 	if errors.Is(err, syscall.ENOTTY) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EINVAL) {
 		return nil
 	}
