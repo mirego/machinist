@@ -242,7 +242,7 @@ func writeResultAtomic(path string, body []byte) error {
 		return fmt.Errorf("create sandbox result: %w", err)
 	}
 	_, writeErr := file.Write(body)
-	syncErr := file.Sync()
+	syncErr := runner.SyncFile(file)
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		_ = os.Remove(temporary)
