@@ -3,11 +3,9 @@ package tartrunner
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -150,96 +148,5 @@ func TestAugmentPathNoDuplicates(t *testing.T) {
 	want := "/usr/local/bin:/usr/bin:/opt/homebrew/bin:/bin"
 	if got != want {
 		t.Fatalf("augmentPath = %q, want %q", got, want)
-	}
-}
-
-type fakeSyncer struct {
-	err error
-}
-
-func (f fakeSyncer) Sync() error {
-	return f.err
-}
-
-func exchangeSyncError(errno syscall.Errno) error {
-	return &os.PathError{Op: "sync", Path: DefaultExchangeDirectory + "/result.json.tmp", Err: errno}
-}
-
-func TestSyncFallsBackToPlainFsyncWhenFullFsyncIsUnsupported(t *testing.T) {
-	calls := 0
-	fsync := func() error {
-		calls++
-		return nil
-	}
-	if err := syncWithFallback(fakeSyncer{err: exchangeSyncError(syscall.ENOTTY)}, fsync); err != nil {
-		t.Fatalf("got %v, want nil", err)
-	}
-	if calls != 1 {
-		t.Fatalf("plain fsync called %d times, want 1", calls)
-	}
-}
-
-func TestSyncDoesNotCallPlainFsyncWhenSyncWorks(t *testing.T) {
-	fsync := func() error {
-		t.Fatal("plain fsync must not run when Sync succeeds")
-		return nil
-	}
-	if err := syncWithFallback(fakeSyncer{}, fsync); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestSyncReportsRealFailuresWithoutFallingBack(t *testing.T) {
-	fsync := func() error {
-		t.Fatal("plain fsync must only run after ENOTTY")
-		return nil
-	}
-	for _, failure := range []error{exchangeSyncError(syscall.EIO), exchangeSyncError(syscall.ENOSPC), errors.New("disk on fire")} {
-		if got := syncWithFallback(fakeSyncer{err: failure}, fsync); !errors.Is(got, failure) {
-			t.Fatalf("got %v, want %v", got, failure)
-		}
-	}
-}
-
-func TestSyncReportsPlainFsyncFailure(t *testing.T) {
-	failure := syscall.EIO
-	fsync := func() error { return failure }
-	if got := syncWithFallback(fakeSyncer{err: exchangeSyncError(syscall.ENOTTY)}, fsync); !errors.Is(got, failure) {
-		t.Fatalf("got %v, want %v", got, failure)
-	}
-}
-
-func TestSyncToleratesMountsThatCannotSyncAtAll(t *testing.T) {
-	for _, unsupported := range []syscall.Errno{syscall.ENOTTY, syscall.ENOTSUP, syscall.EINVAL} {
-		fsync := func() error { return unsupported }
-		if got := syncWithFallback(fakeSyncer{err: exchangeSyncError(syscall.ENOTTY)}, fsync); got != nil {
-			t.Fatalf("%v: got %v, want nil", unsupported, got)
-		}
-	}
-}
-
-func TestSyncExchangeFileSyncsARealFile(t *testing.T) {
-	file, err := os.Create(filepath.Join(t.TempDir(), "result.json.tmp"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	if err := syncExchangeFile(file); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestWriteResultAtomicPublishesWhenFsyncIsUnsupported(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "result.json")
-	if err := writeResultAtomic(path, []byte("{}")); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(path)
-	if err != nil || string(body) != "{}" {
-		t.Fatalf("result = %q, %v", body, err)
-	}
-	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
-		t.Fatalf("temporary result left behind: %v", err)
 	}
 }

@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/owainlewis/machinist/internal/runner"
 )
@@ -236,27 +235,6 @@ func augmentPath(pathValue string, extra ...string) string {
 	return strings.Join(result, string(os.PathListSeparator))
 }
 
-type syncer interface {
-	Sync() error
-}
-
-func syncExchangeFile(file *os.File) error {
-	return syncWithFallback(file, func() error {
-		return syscall.Fsync(int(file.Fd()))
-	})
-}
-
-func syncWithFallback(file syncer, fsync func() error) error {
-	err := file.Sync()
-	if errors.Is(err, syscall.ENOTTY) {
-		err = fsync()
-	}
-	if errors.Is(err, syscall.ENOTTY) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EINVAL) {
-		return nil
-	}
-	return err
-}
-
 func writeResultAtomic(path string, body []byte) error {
 	temporary := path + ".tmp"
 	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
@@ -264,7 +242,7 @@ func writeResultAtomic(path string, body []byte) error {
 		return fmt.Errorf("create sandbox result: %w", err)
 	}
 	_, writeErr := file.Write(body)
-	syncErr := syncExchangeFile(file)
+	syncErr := runner.SyncFile(file)
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		_ = os.Remove(temporary)

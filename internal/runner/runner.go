@@ -553,7 +553,7 @@ func writeResult(path string, result Result) error {
 	if _, err := file.Write(body); err != nil {
 		return fmt.Errorf("write run result: %w", err)
 	}
-	if err := file.Sync(); err != nil {
+	if err := SyncFile(file); err != nil {
 		return fmt.Errorf("sync run result: %w", err)
 	}
 	if err := file.Close(); err != nil {
@@ -575,7 +575,7 @@ func syncDirectory(path string) error {
 		return fmt.Errorf("open directory %q for sync: %w", path, err)
 	}
 	defer directory.Close()
-	if err := directory.Sync(); err != nil {
+	if err := SyncFile(directory); err != nil {
 		return fmt.Errorf("sync directory %q: %w", path, err)
 	}
 	return nil

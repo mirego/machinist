@@ -27,7 +27,7 @@ func recordProcessOwner(runDirectory, owner string) error {
 		_ = file.Close()
 		return fmt.Errorf("record process owner: %w", err)
 	}
-	if err := file.Sync(); err != nil {
+	if err := SyncFile(file); err != nil {
 		_ = file.Close()
 		return fmt.Errorf("sync process owner: %w", err)
 	}

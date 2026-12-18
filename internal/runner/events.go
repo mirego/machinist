@@ -172,7 +172,7 @@ func (log *eventLog) encodeEvent(event Event) ([]byte, error) {
 func (log *eventLog) sync() error {
 	log.mu.Lock()
 	defer log.mu.Unlock()
-	if err := log.file.Sync(); err != nil {
+	if err := SyncFile(log.file); err != nil {
 		return fmt.Errorf("sync event log: %w", err)
 	}
 	return nil
@@ -181,7 +181,7 @@ func (log *eventLog) sync() error {
 func (log *eventLog) close() error {
 	log.mu.Lock()
 	defer log.mu.Unlock()
-	if err := log.file.Sync(); err != nil {
+	if err := SyncFile(log.file); err != nil {
 		_ = log.file.Close()
 		return fmt.Errorf("sync event log: %w", err)
 	}
