@@ -496,7 +496,8 @@ auth:
 4. **Extend existing `securityHeaders` (`internal/controlplane/server.go:457–464`):**
    *   Keep existing `base-uri 'none'`, `font-src 'self'`, `img-src 'self' blob:`,
        `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`.
-   *   Add `https://avatars.githubusercontent.com` to `img-src` (no wildcard `https:`), add
+   *   Add `https://avatars.githubusercontent.com` and `https://lh3.googleusercontent.com`
+       (GitHub and Google profile pictures) to `img-src` (no wildcard `https:`), add
        `X-Frame-Options: DENY`, and add `Strict-Transport-Security: max-age=31536000;
        includeSubDomains` when `isHTTPS`. Do **not** add `form-action 'self'` (breaks OAuth
        redirects in Chrome/Safari if ever triggered via form).

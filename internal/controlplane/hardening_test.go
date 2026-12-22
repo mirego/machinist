@@ -53,7 +53,7 @@ func TestProxyAwareHostCookieAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("X-Frame-Options = %q", got)
 	}
 	csp := resp.Header.Get("Content-Security-Policy")
-	for _, want := range []string{"base-uri 'none'", "frame-ancestors 'none'", "https://avatars.githubusercontent.com", "blob:"} {
+	for _, want := range []string{"base-uri 'none'", "frame-ancestors 'none'", "img-src 'self' blob: https://avatars.githubusercontent.com https://lh3.googleusercontent.com;"} {
 		if !strings.Contains(csp, want) {
 			t.Fatalf("CSP missing %q: %s", want, csp)
 		}
